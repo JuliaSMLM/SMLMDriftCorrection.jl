@@ -13,15 +13,37 @@ const DC = SMLMDriftCorrection
     @test DC._logsumexp_self(x, 2) ≈ log(1 + exp(-0.3) + exp(-2.0))
     # far neighbors only: the self term bounds the contribution at log(1) = 0
     @test DC._logsumexp_self(fill(-1.0e4, 5), 5) == 0.0
+    # neighbor mass far below 1 is kept, not rounded away against the self term's 1
+    @test DC._logsumexp_self(fill(-38.0, 100), 100) ≈ log1p(100exp(-38.0))
+    @test DC._logsumexp_self(fill(-38.0, 100), 100) > 0
     # positive exponents (not produced by KL, which is >= 0) stay finite and exact
     @test DC._logsumexp_self([800.0, 0.0], 2) ≈ 800.0 + log(1 + 2exp(-800.0))
+end
+
+@testset "Neighbor lists exclude the query by identity (coincident localizations)" begin
+    # Two localizations at the same position: KNN can return the other one first, so dropping the
+    # first result kept the query itself and lost its only neighbor.
+    x = [0.0, 0.0, 1.0]; y = [0.0, 0.0, 1.0]
+    st = DC.NeighborState(3, 1, 0.1, 2)
+    DC.build_neighbors!(st, x, y)
+    @test st.neighbor_indices[1, 1] == 2
+    @test st.neighbor_indices[1, 2] == 1
+    z = [0.0, 0.0, 1.0]
+    st3 = DC.NeighborState(3, 1, 0.1, 3)
+    DC.build_neighbors!(st3, x, y, z)
+    @test st3.neighbor_indices[1, 1] == 2
+    @test st3.neighbor_indices[1, 2] == 1
+    nbr = zeros(Int, 2, 1)
+    DC._fill_others!(nbr, 1, [5, 3, 7], 3, 2)
+    @test nbr[:, 1] == [5, 7]
 end
 
 # Sparse 3D/2D emitters on a 16 um field, 2000 frames, molecules that mostly blink in one burst
 # (k_on 0.02 /s, k_off 10 /s), about 18 localizations per um^2, 17 nm lateral precision.
 function sparse_one_burst(nd, seed)
     Random.seed!(seed)
-    (s, _) = simulate(StaticSMLMConfig(5.0, 0.13, 50, 1, 2000, 50.0, nd, [-0.4, 0.4]);
+    (s, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+            nframes = 2000, framerate = 50.0, ndims = nd, zrange = [-0.4, 0.4]);
         pattern = nd == 2 ? Nmer2D(n = 1, d = 0.0) : Nmer3D(n = 1, d = 0.0),
         molecule = GenericFluor(; photons = 3000.0, k_on = 0.02, k_off = 10.0),
         camera = IdealCamera(1:128, 1:128, 0.125))
@@ -62,4 +84,30 @@ end
         rms_err = sqrt(sum(f -> sum(abs2, dev(fit, f) .- dev(truth, f)), frames) / length(frames))
         @test rms_err < 0.010
     end
+end
+
+@testset "Continuous chunked :iterative on sparse one-burst data" begin
+    # Three chunks of 2000 frames and a smooth known drift through driftcorrect, which runs the
+    # merged-cloud intra fit (the per-chunk fits above do not). Without the self term the
+    # residual was 618 nm.
+    Random.seed!(1001)
+    (s0, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+            nframes = 6000, framerate = 50.0, ndims = 2, zrange = [-0.4, 0.4]);
+        pattern = Nmer2D(n = 1, d = 0.0),
+        molecule = GenericFluor(; photons = 3000.0, k_on = 0.01, k_off = 10.0),
+        camera = IdealCamera(1:128, 1:128, 0.125))
+    s = deepcopy(s0)
+    nf = s.n_frames
+    for e in s.emitters
+        t = (e.frame - 1) / (nf - 1)
+        e.x += 0.10 * t + 0.03 * sin(2π * 0.7 * t)
+        e.y += -0.06 * t + 0.04 * t^2 + 0.02 * sin(2π * 1.1 * t)
+    end
+    (sc, _) = driftcorrect(s; dataset_mode = :continuous, chunk_frames = 2000, quality = :iterative, degree = 2)
+    rx = [sc.emitters[i].x - s0.emitters[i].x for i in eachindex(s0.emitters)]
+    ry = [sc.emitters[i].y - s0.emitters[i].y for i in eachindex(s0.emitters)]
+    avg(v) = sum(v) / length(v)
+    rx .-= avg(rx)
+    ry .-= avg(ry)
+    @test sqrt(avg(rx .^ 2 .+ ry .^ 2)) < 0.015
 end

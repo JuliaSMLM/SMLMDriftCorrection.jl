@@ -774,7 +774,7 @@ using Random
                 2,       # ndims (2D)
                 [0.0, 1.0]
             )
-            function pfc_fixture(rscale)
+            function pfc_fixture(rscale; dseed = 321)
                 Random.seed!(7)
                 (truth, _) = simulate(
                     params_pfc;
@@ -782,7 +782,7 @@ using Random
                     molecule=GenericFluor(; photons=5000.0, k_on=0.05, k_off=50.0),
                     camera=IdealCamera(1:64, 1:64, 0.1)
                 )
-                Random.seed!(321)
+                Random.seed!(dseed)
                 drift = DC.LegendrePolynomial(truth; degree=2,
                                                initialize="random", rscale=rscale)
                 drift.inter[1].dm .= 0.0
@@ -790,10 +790,9 @@ using Random
             end
 
             # Apply a known random drift large enough to dominate noise, and inside what
-            # the default fit can remove on this dense fixture: rscale=0.15 (about 200 nm
-            # RMSD) corrects to under 4 nm on every seed tried, while 0.2 leaves 47-184 nm
-            # on 4 of 8 seeds and 0.3 most of the drift. The metric's floor on true data
-            # is about 0.02, so a corrected value far above that is a failed fit.
+            # the default fit can remove on this dense fixture (see "Intra capture range" below;
+            # 0.3 is past it). The metric's floor on true data is about 0.02, so a corrected
+            # value far above that is a failed fit.
             smld_pfc, smld_drifted_pfc = pfc_fixture(0.1)
 
             # Drift-correct
@@ -838,15 +837,27 @@ using Random
             @test drifted_total > corrected_total
             @test corrected_total < 0.05
 
-            truth_large, drifted_large = pfc_fixture(0.3)
-            corrected_large, _ = DC.driftcorrect(drifted_large)
-            errors_x = [c.x - t.x for (c, t) in zip(corrected_large.emitters, truth_large.emitters)]
-            errors_y = [c.y - t.y for (c, t) in zip(corrected_large.emitters, truth_large.emitters)]
-            errors_x .-= sum(errors_x) / length(errors_x)
-            errors_y .-= sum(errors_y) / length(errors_y)
-            rmsd = 1000 * sqrt((sum(abs2, errors_x) + sum(abs2, errors_y)) / length(errors_x))
-            # A fix flips this assertion; the limit is documented in Known limits.
-            @test_broken rmsd < 10
+            function corrected_rmsd_nm(rscale; dseed = 321)
+                truth_c, drifted_c = pfc_fixture(rscale; dseed)
+                corrected_c, _ = DC.driftcorrect(drifted_c)
+                errors_x = [c.x - t.x for (c, t) in zip(corrected_c.emitters, truth_c.emitters)]
+                errors_y = [c.y - t.y for (c, t) in zip(corrected_c.emitters, truth_c.emitters)]
+                errors_x .-= sum(errors_x) / length(errors_x)
+                errors_y .-= sum(errors_y) / length(errors_y)
+                return 1000 * sqrt((sum(abs2, errors_x) + sum(abs2, errors_y)) / length(errors_x))
+            end
+            # Intra capture range. The coarse-to-fine stages of the intra fit (σ widened by
+            # 160, 80 and 40 nm, then the measured σ) capture these degree-2 drifts of 231, 249
+            # and 292 nm RMSD from the zero start; the measured-σ fit alone with the self term
+            # left 157, 141 and 108 nm.
+            @testset "Intra capture range: dense fixture, 230-290 nm RMSD" begin
+                for (rscale, dseed) in ((0.175, 321), (0.175, 3), (0.2, 2))
+                    @test corrected_rmsd_nm(rscale; dseed) < 10
+                end
+            end
+            # 0.3 (396 nm RMSD) is past the capture range. A fix flips this assertion; the
+            # limit is documented in Known limits.
+            @test_broken corrected_rmsd_nm(0.3) < 10
 
             # --- Inter mode ---
             res_inter = SMLMDriftCorrection.position_frame_correlation(
