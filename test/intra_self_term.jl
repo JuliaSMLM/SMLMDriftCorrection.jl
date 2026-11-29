@@ -152,3 +152,37 @@ end
         @test got ≈ expected rtol = 1e-12
     end
 end
+
+# Hand-placed localizations (from the Codex review of this change): positions, frame and precision.
+function placed(sets; nf = 100)
+    em = [Emitter2DFit{Float64}(x, y, 1000.0, 10.0, σ, σ, 0.0, 0.0; σ_xy = 0.0, frame = f, dataset = d)
+          for (d, xs) in enumerate(sets) for (x, y, f, σ) in xs]
+    return BasicSMLD(em, IdealCamera(1:64, 1:64, 0.1), nf, length(sets), Dict{String, Any}())
+end
+
+@testset "Intra fit reaches a drift between two observation times (coarse-to-fine candidate)" begin
+    # Eight sites, each localized at frames 1 and 100 with 8 nm precision, the second 80 nm to the
+    # left. At the measured σ the partners are 10 σ apart and add no gradient from the zero start;
+    # the coarse-to-fine candidate reaches them (without it the fit stayed at 0).
+    s = placed([[(0.5 + 0.55i + (f == 1 ? 0.0 : -0.08), 0.6 + 0.25 * mod(i, 2), f, 0.008)
+                 for i in 0:7 for f in (1, 100)]])
+    (_, info) = driftcorrect(s; degree = 1, warm_start = DC.LegendrePolynomial(s; degree = 1))
+    @test 2 * info.model.intra[1].dm[1].coefficients[1] ≈ -0.080 atol = 0.003
+end
+
+@testset "Continuous :iterative keeps a slope the boundary CC cannot see (prior weighting)" begin
+    # Two chunks of 13 sites, a true +16 nm linear drift through both, localized at each chunk's
+    # first and last frame with 3 nm precision; the chunk CC rounds the 16 nm boundary step to 0.
+    # With the boundary prior on the mean cost the :iterative pass bent the slopes to -0.5 and -16 nm.
+    D = 0.016
+    pts = [(0.40 + 0.40i + 0.011, 0.32 + 0.14 * mod(i^2 + 2i, 7)) for i in 0:12]
+    τ(f) = f == 1 ? -1.0 : 1.0
+    s = placed([[(x + (d - 1) * D + D / 2 * τ(f), y + (iseven(i) ? -1 : 1) * 0.0004 * τ(f), f, 0.003)
+                 for (i, (x, y)) in enumerate(pts) for f in (1, 100)] for d in 1:2])
+    warm = DC.LegendrePolynomial(s; degree = 1)
+    (_, info) = driftcorrect(s; dataset_mode = :continuous, quality = :iterative, degree = 1, maxn = 3,
+                             warm_start = warm)
+    for d in 1:2
+        @test 2 * info.model.intra[d].dm[1].coefficients[1] ≈ D atol = 0.002
+    end
+end

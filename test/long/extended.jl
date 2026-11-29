@@ -873,6 +873,35 @@ using Random
         end
     end
 
+    # --- Continuous :iterative keeps a step on a chunk boundary ---
+    @testset "Continuous :iterative keeps a 60 nm step on a chunk boundary" begin
+        # Three chunks of 2000 frames, smooth drift plus a 60 nm x step at frame 2001. The chunk CC
+        # measures the step; the intra boundary prior, weighted as a log-posterior, no longer
+        # smooths it back (with the prior on the mean cost: 17.6 nm RMS, a 97 nm step left).
+        Random.seed!(11)
+        (sj0, _) = simulate(StaticSMLMConfig(; density = 2.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+                nframes = 6000, framerate = 50.0, ndims = 2, zrange = [-0.4, 0.4]);
+            pattern = Nmer2D(n = 1, d = 0.0), molecule = GenericFluor(; photons = 3000.0, k_on = 0.2, k_off = 10.0),
+            camera = IdealCamera(1:128, 1:128, 0.125))
+        sj = deepcopy(sj0)
+        for e in sj.emitters
+            t = (e.frame - 1) / (sj.n_frames - 1)
+            e.x += 0.05 * t + (e.frame > 2000 ? 0.06 : 0.0)
+            e.y += -0.04 * t
+        end
+        (sjc, _) = driftcorrect(sj; dataset_mode = :continuous, chunk_frames = 2000, quality = :iterative, degree = 2)
+        rx = [sjc.emitters[i].x - sj0.emitters[i].x for i in eachindex(sj0.emitters)]
+        ry = [sjc.emitters[i].y - sj0.emitters[i].y for i in eachindex(sj0.emitters)]
+        rx .-= sum(rx) / length(rx); ry .-= sum(ry) / length(ry)
+        rms = 1000 * sqrt(sum(rx .^ 2 .+ ry .^ 2) / length(rx))
+        fr = [e.frame for e in sj0.emitters]
+        before = findall(f -> 1800 <= f <= 2000, fr); after = findall(f -> 2001 <= f <= 2200, fr)
+        step_left = 1000 * (sum(rx[after]) / length(after) - sum(rx[before]) / length(before))
+        print("continuous boundary step: rms = $(round(rms; digits = 2)) nm, step left = $(round(step_left; digits = 2)) nm\n")
+        @test rms < 3
+        @test abs(step_left) < 5
+    end
+
     # --- Continuous mode: full-sim drift recovery (CC seed) ---
     @testset "Continuous mode (CC seed) full sim" begin
         # One dense acquisition with a known smooth drift (zero at frame 1, matching the

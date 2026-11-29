@@ -110,9 +110,15 @@ Rebuild gating uses drift **vectors** at test frames `[1, mid, end]` (see
 `drift_vecs!` / `max_drift_vec_delta` in costfuns.jl), so direction/sign changes
 at the same magnitude still trigger a rebuild.
 
+The cost is the entropy bound with each localization's own term in its neighbor sum
+(`_logsumexp_self`).
+
 Two modes:
 - **Per-dataset** (default): Neighbors come from this dataset only. Correct for
-  iteration 1 when inter is not yet populated.
+  iteration 1 when inter is not yet populated. Two candidates are fitted from the
+  starting model, the measured-σ fit and a coarse-to-fine fit (σ widened in quadrature by
+  `_INTRA_COARSE_SIGMAS`, then the measured σ), and the one with the lower measured-σ cost,
+  with neighbors found at each, is kept.
 - **Merged-cloud** (when `ref_coords` is passed): Neighbors come from the combined
   cloud of this dataset + all other (already-corrected) datasets. Used for
   iteration 2+ to anchor intra against the same structural scaffold that
