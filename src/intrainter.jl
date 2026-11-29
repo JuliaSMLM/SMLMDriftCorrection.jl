@@ -91,6 +91,12 @@ function correctdrift!(smld::SMLD, shift::Vector{Float64})
     end
 end
 
+# Widths (μm) added in quadrature to each localization's σ for the coarse-to-fine stages of the
+# per-dataset intra fit (findintra!). Measured on the dense simulated
+# fixture of test/long/extended.jl: degree-2 drifts of 230-290 nm RMSD are captured from the
+# zero start (the measured-σ fit alone left 100-210 nm).
+const _INTRA_COARSE_SIGMAS = (0.16, 0.08, 0.04)
+
 """
     findintra!(intra, smld, dataset, maxn; skip_init=false, ref_coords=nothing)
 
@@ -192,19 +198,11 @@ function findintra!(intra::AbstractIntraDrift,
         end
 
         state.allow_rebuild = false
-        opt = Optim.Options(iterations=10000, f_abstol=1e-2, x_abstol=1e-4, show_trace=false)
-        max_outer = 3
-        local res
-        for _ in 1:max_outer
-            res = optimize(myfun, θ0, opt)
-            theta2intra!(intra, res.minimizer)
-            θ0 = res.minimizer
+        # Optim's Nelder-Mead stops on g_abstol (the spread of the simplex's function values) only.
+        opt = Optim.Options(iterations=10000, show_trace=false)
 
-            drift_vecs!(state.current_drift_vecs, intra, nframes)
-            if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) < state.rebuild_threshold
-                break
-            end
-
+        # neighbors of the positions corrected by the current model
+        rebuild_neighbors! = function ()
             @inbounds for i in 1:N
                 x_work[i] = correctdrift(x[i], framenum[i], intra.dm[1])
                 y_work[i] = correctdrift(y[i], framenum[i], intra.dm[2])
@@ -217,6 +215,45 @@ function findintra!(intra::AbstractIntraDrift,
                 end
                 build_neighbors!(state, x_work, y_work, z_work)
             end
+        end
+
+        # Coarse to fine: one fit per width in _INTRA_COARSE_SIGMAS, with each localization's σ
+        # widened by it in quadrature, before the fit at the measured σ. The self term bounds
+        # each localization's term, so a partner more than a few σ away (spread apart by a large
+        # drift) adds almost no gradient at the measured σ; at a widened σ it still does. Run from
+        # a warm start too: a start that is already right stays in its basin.
+        for s in _INTRA_COARSE_SIGMAS
+            rebuild_neighbors!()
+            σ_x_c = sqrt.(σ_x .^ 2 .+ s^2)
+            σ_y_c = sqrt.(σ_y .^ 2 .+ s^2)
+            fc = if intra.ndims == 2
+                θ -> costfun_entropy_intra_2D_adaptive(θ, x, y, σ_x_c, σ_y_c, framenum, maxn, intra,
+                                                       state, nframes; x_work=x_work, y_work=y_work)
+            else
+                σ_z_c = sqrt.(σ_z .^ 2 .+ s^2)
+                θ -> costfun_entropy_intra_3D_adaptive(θ, x, y, z, σ_x_c, σ_y_c, σ_z_c, framenum, maxn,
+                                                       intra, state, nframes;
+                                                       x_work=x_work, y_work=y_work, z_work=z_work)
+            end
+            θ0 = Optim.minimizer(optimize(fc, θ0, opt))
+            theta2intra!(intra, θ0)
+        end
+        rebuild_neighbors!()
+        drift_vecs!(state.last_drift_vecs, intra, nframes)
+
+        max_outer = 3
+        local res
+        for _ in 1:max_outer
+            res = optimize(myfun, θ0, opt)
+            theta2intra!(intra, res.minimizer)
+            θ0 = res.minimizer
+
+            drift_vecs!(state.current_drift_vecs, intra, nframes)
+            if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) < state.rebuild_threshold
+                break
+            end
+
+            rebuild_neighbors!()
             state.last_drift_vecs .= state.current_drift_vecs
         end
         theta2intra!(intra, res.minimizer)
@@ -303,10 +340,14 @@ function findintra!(intra::AbstractIntraDrift,
     myfun = if boundary_prior === nothing
         base_cost
     else
-        let prior = boundary_prior, intra_ref = intra, N_frames = nframes
+        # The entropy cost is a mean over the N localizations; as a log-posterior the data term is
+        # N times it, and the Gaussian prior on an endpoint gap is gap^2 / (2σ^2) = (λ/2) gap^2
+        # (λ = 1/σ^2). Dividing by N gives the weight relative to the mean: λ / (2N). With λ on
+        # the mean directly, the prior outweighed a data term that the self term keeps bounded
+        # (each localization's term varies by at most log(k + 1)).
+        let prior = boundary_prior, intra_ref = intra, N_frames = nframes, λ = boundary_prior.λ / (2 * N)
             θ -> begin
                 c = base_cost(θ)
-                λ = prior.λ
                 st = prior.start_target
                 en = prior.end_target
                 if st !== nothing
@@ -331,7 +372,7 @@ function findintra!(intra::AbstractIntraDrift,
     myfun(θ0)
     state.allow_rebuild = false
 
-    opt = Optim.Options(iterations=10000, f_abstol=1e-2, x_abstol=1e-4, show_trace=false)
+    opt = Optim.Options(iterations=10000, show_trace=false)  # Nelder-Mead stops on g_abstol only
     max_outer = 3
     local res
     for _ in 1:max_outer

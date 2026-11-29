@@ -39,11 +39,13 @@ squared distance without limit and lets isolated localizations decide a drift fi
         xi = x[i]
         m = ifelse(xi > m, xi, m)
     end
-    s = exp(-m)
+    s = zero(T)
     @inbounds for i in 1:n
         s += exp(x[i] - m)
     end
-    return m + log(s)
+    # -KL <= 0, so m = 0 in use: log1p keeps neighbor mass far below 1 (adding it to the 1 of
+    # the self term first would round it away)
+    return m == 0 ? log1p(s) : m + log(exp(-m) + s)
 end
 
 # ============================================================================
@@ -290,9 +292,12 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
         xi, yi = x[i], y[i]
         sxi, syi = σ_x[i], σ_y[i]
 
-        for j in 1:maxn
-            jj = idx[j+1]  # +1 because first neighbor is self
+        j = 0
+        for jj in idx  # skip the query by identity (coincident points can come first)
+            jj == i && continue
+            j += 1
             kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
+            j == maxn && break
         end
 
         out += _logsumexp(kldiv, maxn) - log_maxn
@@ -322,10 +327,13 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
         xi, yi, zi = x[i], y[i], z[i]
         sxi, syi, szi = σ_x[i], σ_y[i], σ_z[i]
 
-        for j in 1:maxn
-            jj = idx[j+1]
+        j = 0
+        for jj in idx  # skip the query by identity (coincident points can come first)
+            jj == i && continue
+            j += 1
             kldiv[j] = -divfunc(xi, yi, zi, sxi, syi, szi,
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
+            j == maxn && break
         end
 
         out += _logsumexp(kldiv, maxn) - log_maxn
