@@ -104,7 +104,7 @@ traj = drift_trajectory(info.model)
 # traj.frames, traj.x, traj.y (and traj.z for 3D)
 
 # Joins the datasets' polynomials end to end and leaves out the inter shifts (in continuous
-# mode, the shift measured at each chunk boundary); the default above is the applied correction
+# mode, the shift at each chunk boundary); the default above is the fitted drift, inter + intra
 traj = drift_trajectory(info.model; cumulative=true)
 ```
 

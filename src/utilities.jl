@@ -166,8 +166,12 @@ Extract drift trajectory from a drift model for plotting.
 - `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints,
   leaving out the inter shifts. Useful for registered acquisitions where you want to
   visualize what drift would look like without stage registration. In continuous mode
-  it leaves out the shift measured at each chunk boundary, so it is not the applied
-  correction; use the default there. Default: false.
+  it leaves out the shift measured at each chunk boundary; use the default there.
+  Default: false.
+
+At frames without localizations the trajectory is the fitted polynomial extrapolated. The
+global `frames` assume chunks of equal length; with `n_chunks` the chunks can differ by a
+frame, and the axis is then offset from the frames the correction used.
 
 With `cumulative=false` each point is the *total* drift of its dataset at that frame,
 `inter[ds] + intra[ds](frame)`: the inter-dataset shift is included, so the extrema of

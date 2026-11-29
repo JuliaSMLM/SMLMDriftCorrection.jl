@@ -180,5 +180,8 @@ end
     @test_throws ArgumentError driftcorrect(s; maxn = -1)
     (_, info) = driftcorrect(s; degree = 0)
     @test_throws ArgumentError driftcorrect(s, info; maxn = 0)
+    @test_throws ArgumentError driftcorrect(s, info; maxn = -1)
     @test_throws ArgumentError align_smld([s, deepcopy(s)]; maxn = 0)
+    @test_throws ArgumentError align_smld([s, deepcopy(s)]; maxn = -1)
+    @test_throws ArgumentError align_smld([s, deepcopy(s)]; method = :fft, maxn = -1)
 end

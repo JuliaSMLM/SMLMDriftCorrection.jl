@@ -193,7 +193,7 @@ Pass the original, uncorrected `smld` with its `info1`. Continuation reuses the 
 The modes use different inter-dataset algorithms; see Dataset Modes in [Theory and Workflow](@ref "Theory and Workflow"). `quality=:fft` ignores `dataset_mode`.
 
 - **`:registered`** (default): datasets are independent acquisitions (CC-primary inter alignment).
-- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). `drift_trajectory(info.model)` plots the applied drift, including the shift measured at each chunk boundary (`cumulative=true` joins the chunks' polynomial endpoints and leaves those shifts out).
+- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). `drift_trajectory(info.model)` plots the fitted drift of each chunk, including the shift at each chunk boundary (`cumulative=true` joins the chunks' polynomial endpoints and leaves those shifts out); at frames without localizations it shows the extrapolated polynomial.
 
 ## Algorithm
 

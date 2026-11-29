@@ -136,7 +136,7 @@ Two modes:
   the dataset id per element; `exclude_dataset` is the dataset to *exclude*
   from the reference (the one being optimized).
 - `boundary_prior=nothing`: merged-cloud path only (continuous `:iterative`).
-  `(λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
+  `(; λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
   frames 1 and `n_frames` and the targets (either may be `nothing`), weighted λ/(2N) on the
   mean cost (N = this dataset's localizations, λ = 1/σ²).
 """

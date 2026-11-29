@@ -206,7 +206,7 @@ Extract drift trajectory from fitted model for plotting.
 **Example:**
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
-traj = drift_trajectory(info.model)                    # the applied correction (any mode)
+traj = drift_trajectory(info.model)                    # fitted drift, inter + intra (any mode)
 traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, inter shifts left out
 ```
 
