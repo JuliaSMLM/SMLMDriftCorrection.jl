@@ -117,6 +117,7 @@ function _compute_local_residuals(x::Vector{Float64}, y::Vector{Float64},
         sum_z = 0.0
         j = 0
         for nb in idx_i  # skip the query by identity (coincident points can come first)
+            j == k && break
             nb == i && continue
             j += 1
             sum_x += x[nb]
@@ -124,7 +125,6 @@ function _compute_local_residuals(x::Vector{Float64}, y::Vector{Float64},
             if is_3d
                 sum_z += z[nb]
             end
-            j == k && break
         end
         residuals_x[i] = x[i] - sum_x * inv_k
         residuals_y[i] = y[i] - sum_y * inv_k

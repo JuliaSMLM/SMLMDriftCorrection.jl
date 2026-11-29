@@ -183,18 +183,13 @@ function findintra!(intra::AbstractIntraDrift,
         k = min(maxn, N - 1)
         state = NeighborState(N, k, rebuild_threshold, intra.ndims)
 
-        if intra.ndims == 2
-            build_neighbors!(state, x, y)
-            drift_vecs!(state.last_drift_vecs, intra, nframes)  # record drift at build time
-            myfun = θ -> costfun_entropy_intra_2D_adaptive(θ, x, y, σ_x, σ_y, framenum, maxn, intra,
-                                                           state, nframes;
-                                                           x_work=x_work, y_work=y_work)
+        myfun = if intra.ndims == 2
+            θ -> costfun_entropy_intra_2D_adaptive(θ, x, y, σ_x, σ_y, framenum, maxn, intra,
+                                                   state, nframes; x_work=x_work, y_work=y_work)
         else
-            build_neighbors!(state, x, y, z)
-            drift_vecs!(state.last_drift_vecs, intra, nframes)
-            myfun = θ -> costfun_entropy_intra_3D_adaptive(θ, x, y, z, σ_x, σ_y, σ_z, framenum, maxn, intra,
-                                                           state, nframes;
-                                                           x_work=x_work, y_work=y_work, z_work=z_work)
+            θ -> costfun_entropy_intra_3D_adaptive(θ, x, y, z, σ_x, σ_y, σ_z, framenum, maxn, intra,
+                                                   state, nframes;
+                                                   x_work=x_work, y_work=y_work, z_work=z_work)
         end
 
         state.allow_rebuild = false
@@ -217,46 +212,63 @@ function findintra!(intra::AbstractIntraDrift,
             end
         end
 
-        # Coarse to fine: one fit per width in _INTRA_COARSE_SIGMAS, with each localization's σ
-        # widened by it in quadrature, before the fit at the measured σ. The self term bounds
-        # each localization's term, so a partner more than a few σ away (spread apart by a large
-        # drift) adds almost no gradient at the measured σ; at a widened σ it still does. Run from
-        # a warm start too: a start that is already right stays in its basin.
+        # Fit at the measured σ from θ: frozen neighbors per optimize, rebuilt between passes
+        # when the drift has moved more than the rebuild threshold.
+        fit_measured = function (θ)
+            theta2intra!(intra, θ)
+            rebuild_neighbors!()
+            drift_vecs!(state.last_drift_vecs, intra, nframes)
+            for _ in 1:3
+                θ = Optim.minimizer(optimize(myfun, θ, opt))
+                theta2intra!(intra, θ)
+                drift_vecs!(state.current_drift_vecs, intra, nframes)
+                max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) <
+                    state.rebuild_threshold && break
+                rebuild_neighbors!()
+                state.last_drift_vecs .= state.current_drift_vecs
+            end
+            return θ
+        end
+
+        # the measured-σ cost at θ with neighbors built there
+        fresh_cost = function (θ)
+            theta2intra!(intra, θ)
+            rebuild_neighbors!()
+            return myfun(θ)
+        end
+
+        # Two candidates, both from the incoming model, compared on the measured-σ cost with
+        # fresh neighbors; the lower wins, a tie keeps the first.
+        # (1) The measured-σ fit alone.
+        # (2) Coarse to fine: one fit per width in _INTRA_COARSE_SIGMAS, with each localization's
+        #     σ widened by it in quadrature, then the measured-σ fit. The self term bounds each
+        #     localization's term, so a partner more than a few σ away (spread apart by a large
+        #     drift) adds almost no gradient at the measured σ; at a widened σ it still does.
+        # The coarse stages can also merge different nearby sites that are active at different
+        # times into a drift that is not there; the comparison keeps the start's own fit then.
+        θ_in = copy(θ0)
+        θ_measured = fit_measured(θ_in)
+        θ = θ_in
+        theta2intra!(intra, θ)
         for s in _INTRA_COARSE_SIGMAS
             rebuild_neighbors!()
             σ_x_c = sqrt.(σ_x .^ 2 .+ s^2)
             σ_y_c = sqrt.(σ_y .^ 2 .+ s^2)
             fc = if intra.ndims == 2
-                θ -> costfun_entropy_intra_2D_adaptive(θ, x, y, σ_x_c, σ_y_c, framenum, maxn, intra,
-                                                       state, nframes; x_work=x_work, y_work=y_work)
+                θc -> costfun_entropy_intra_2D_adaptive(θc, x, y, σ_x_c, σ_y_c, framenum, maxn, intra,
+                                                        state, nframes; x_work=x_work, y_work=y_work)
             else
                 σ_z_c = sqrt.(σ_z .^ 2 .+ s^2)
-                θ -> costfun_entropy_intra_3D_adaptive(θ, x, y, z, σ_x_c, σ_y_c, σ_z_c, framenum, maxn,
-                                                       intra, state, nframes;
-                                                       x_work=x_work, y_work=y_work, z_work=z_work)
+                θc -> costfun_entropy_intra_3D_adaptive(θc, x, y, z, σ_x_c, σ_y_c, σ_z_c, framenum, maxn,
+                                                        intra, state, nframes;
+                                                        x_work=x_work, y_work=y_work, z_work=z_work)
             end
-            θ0 = Optim.minimizer(optimize(fc, θ0, opt))
-            theta2intra!(intra, θ0)
+            θ = Optim.minimizer(optimize(fc, θ, opt))
+            theta2intra!(intra, θ)
         end
-        rebuild_neighbors!()
-        drift_vecs!(state.last_drift_vecs, intra, nframes)
-
-        max_outer = 3
-        local res
-        for _ in 1:max_outer
-            res = optimize(myfun, θ0, opt)
-            theta2intra!(intra, res.minimizer)
-            θ0 = res.minimizer
-
-            drift_vecs!(state.current_drift_vecs, intra, nframes)
-            if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) < state.rebuild_threshold
-                break
-            end
-
-            rebuild_neighbors!()
-            state.last_drift_vecs .= state.current_drift_vecs
-        end
-        theta2intra!(intra, res.minimizer)
+        θ_coarse = fit_measured(θ)
+        best = fresh_cost(θ_coarse) < fresh_cost(θ_measured) ? θ_coarse : θ_measured
+        theta2intra!(intra, best)
         return
     end
 

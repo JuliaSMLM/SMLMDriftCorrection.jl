@@ -105,6 +105,8 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
 
     t_start = time_ns()
 
+    maxn >= 1 || throw(ArgumentError("maxn must be at least 1 (neighbors per localization), got $maxn"))
+
     # Validate quality tier
     if quality ∉ (:fft, :singlepass, :iterative)
         error("Unknown quality: $quality. Use :fft, :singlepass, or :iterative")
@@ -256,6 +258,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
 
     t_start = time_ns()
 
+    maxn >= 1 || throw(ArgumentError("maxn must be at least 1 (neighbors per localization), got $maxn"))
     if dataset_mode ∉ (:registered, :continuous)
         throw(ArgumentError("Unknown dataset_mode: $dataset_mode. Use :registered or :continuous"))
     end
@@ -693,14 +696,13 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # `target = total_end_{n-1} - inter[n]` where `total_end_{n-1} = inter[n-1] +
         # intra[n-1](N_frames)`. Analogous for the endpoint.
         #
-        # λ scale: the θ-dependent entropy cost is `entropy_HD - out/N_n` where
-        # entropy_HD is θ-independent and `out/N_n` is per-locus averaged. So the
-        # θ-varying part is O(1) per evaluation, not O(N_n). The prior is also O(1)
-        # per endpoint, so using `λ = 1/σ²` with σ from _estimate_continuous_lambda
-        # (typical boundary-gap uncertainty, few nm) puts a ~1-unit penalty at the
-        # σ level and a ~10-100× penalty at 10-100 nm deviation — comparable to
-        # per-iteration entropy changes. We do NOT divide λ by N_n: the prior lives
-        # at the same scale as the optimization-relevant entropy term.
+        # λ = 1/σ² with σ from _estimate_continuous_lambda (typical boundary gap, floored at
+        # 1 nm). findintra! weights it as a log-posterior against the per-localization mean
+        # cost: λ/(2N_n) (the data term counts each of the chunk's N_n localizations once, the
+        # Gaussian gap penalty is gap²/(2σ²)). With λ on the mean directly, the prior could
+        # outweigh a data term the self term keeps bounded. On SMLMSim continuous data with a
+        # middle chunk interrupted to a 200-frame window (dense), λ on the mean left 112-279
+        # nm and λ/(2N_n) 0.7-0.8 nm.
         #
         # Without this prior, merged-cloud intra on sparse data can drift into
         # polynomials whose endpoints don't match the warmstart chain, producing

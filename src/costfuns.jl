@@ -55,10 +55,10 @@ coincide the query may be missing from `idx`; the first `k` others are kept eith
                                self::Int, k::Int)
     j = 0
     @inbounds for c in idx
+        j == k && break
         c == self && continue
         j += 1
         nbr[j, col] = c
-        j == k && break
     end
     return nbr
 end

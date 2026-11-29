@@ -294,10 +294,10 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
 
         j = 0
         for jj in idx  # skip the query by identity (coincident points can come first)
+            j == maxn && break
             jj == i && continue
             j += 1
             kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
-            j == maxn && break
         end
 
         out += _logsumexp(kldiv, maxn) - log_maxn
@@ -329,11 +329,11 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
 
         j = 0
         for jj in idx  # skip the query by identity (coincident points can come first)
+            j == maxn && break
             jj == i && continue
             j += 1
             kldiv[j] = -divfunc(xi, yi, zi, sxi, syi, szi,
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
-            j == maxn && break
         end
 
         out += _logsumexp(kldiv, maxn) - log_maxn
