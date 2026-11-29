@@ -199,15 +199,15 @@ Extract drift trajectory from fitted model for plotting.
 **Keywords:**
 - `dataset`: specific dataset to extract (default: all)
 - `frames`: frame range to evaluate (default: 1:n_frames)
-- `cumulative`: if true, chain datasets end-to-end showing total accumulated drift (useful for continuous mode)
+- `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints; this leaves out the inter shifts (in continuous mode, the shift measured at each chunk boundary), so it is not the applied correction
 
 **Returns:** `(frames, x, y, dataset)` or `(frames, x, y, z, dataset)` for 3D
 
 **Example:**
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
-traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model)                    # the applied correction (any mode)
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, inter shifts left out
 ```
 
 ### position_frame_correlation
@@ -488,7 +488,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 ```julia
 config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
 (smld_corrected, info) = driftcorrect(smld, config)
-traj = drift_trajectory(info.model; cumulative=true)
+traj = drift_trajectory(info.model)  # includes the shift measured at each chunk boundary
 ```
 
 ### Warm Start from Previous Result

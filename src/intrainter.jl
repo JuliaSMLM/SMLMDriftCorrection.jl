@@ -98,13 +98,14 @@ end
 const _INTRA_COARSE_SIGMAS = (0.16, 0.08, 0.04)
 
 """
-    findintra!(intra, smld, dataset, maxn; skip_init=false, ref_coords=nothing)
+    findintra!(intra, smld, dataset, maxn; skip_init=false, ref_coords=nothing, boundary_prior=nothing)
 
 Find and correct intra-dataset drift using entropy minimization with
 adaptive KDTree neighbor rebuilding.
 
 Each `optimize(...)` call sees a frozen KDTree, so the objective is deterministic
-for Nelder-Mead. Rebuilds happen in an outer loop, triggered only when the drift
+for Nelder-Mead. Neighbors are found again at the start of each candidate fit, each coarse
+stage and each candidate's final scoring, and in the outer loop of a fit when the drift
 polynomial has moved by more than `rebuild_threshold` (μm) since the last rebuild.
 Rebuild gating uses drift **vectors** at test frames `[1, mid, end]` (see
 `drift_vecs!` / `max_drift_vec_delta` in costfuns.jl), so direction/sign changes
@@ -134,6 +135,10 @@ Two modes:
   All coordinate arrays are fully-corrected in the common frame; `ds_all` is
   the dataset id per element; `exclude_dataset` is the dataset to *exclude*
   from the reference (the one being optimized).
+- `boundary_prior=nothing`: merged-cloud path only (continuous `:iterative`).
+  `(λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
+  frames 1 and `n_frames` and the targets (either may be `nothing`), weighted λ/(2N) on the
+  mean cost (N = this dataset's localizations, λ = 1/σ²).
 """
 function findintra!(intra::AbstractIntraDrift,
     smld::SMLD,
@@ -251,7 +256,8 @@ function findintra!(intra::AbstractIntraDrift,
         #     localization's term, so a partner more than a few σ away (spread apart by a large
         #     drift) adds almost no gradient at the measured σ; at a widened σ it still does.
         # The coarse stages can also merge different nearby sites that are active at different
-        # times into a drift that is not there; the comparison keeps the start's own fit then.
+        # times into a drift that is not there; the comparison keeps the measured-σ fit when the
+        # measured-σ cost prefers it, and not when the merge also lowers that cost.
         θ_in = copy(θ0)
         θ_measured = fit_measured(θ_in)
         θ = θ_in

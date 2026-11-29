@@ -132,7 +132,7 @@ Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Sh
 ### drift_trajectory
 ```julia
 traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, inter shifts left out
 ```
 Extract drift trajectory for plotting. Returns NamedTuple with `frames`, `x`, `y` (and `z` for 3D), `dataset`.
 

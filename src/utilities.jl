@@ -163,9 +163,11 @@ Extract drift trajectory from a drift model for plotting.
 - `model`: Polynomial or LegendrePolynomial drift model
 - `dataset`: specific dataset to extract (default: all datasets)
 - `frames`: frame range to evaluate (default: 1:n_frames for each dataset)
-- `cumulative`: if true, chain datasets end-to-end showing total accumulated drift.
-  Useful for registered acquisitions where you want to visualize what drift
-  would look like without stage registration. Default: false.
+- `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints,
+  leaving out the inter shifts. Useful for registered acquisitions where you want to
+  visualize what drift would look like without stage registration. In continuous mode
+  it leaves out the shift measured at each chunk boundary, so it is not the applied
+  correction; use the default there. Default: false.
 
 With `cumulative=false` each point is the *total* drift of its dataset at that frame,
 `inter[ds] + intra[ds](frame)`: the inter-dataset shift is included, so the extrema of

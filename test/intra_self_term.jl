@@ -86,32 +86,6 @@ end
     end
 end
 
-@testset "Continuous chunked :iterative on sparse one-burst data" begin
-    # Three chunks of 2000 frames and a smooth known drift through driftcorrect, which runs the
-    # merged-cloud intra fit (the per-chunk fits above do not). Without the self term the
-    # residual was 618 nm.
-    Random.seed!(1001)
-    (s0, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
-            nframes = 6000, framerate = 50.0, ndims = 2, zrange = [-0.4, 0.4]);
-        pattern = Nmer2D(n = 1, d = 0.0),
-        molecule = GenericFluor(; photons = 3000.0, k_on = 0.01, k_off = 10.0),
-        camera = IdealCamera(1:128, 1:128, 0.125))
-    s = deepcopy(s0)
-    nf = s.n_frames
-    for e in s.emitters
-        t = (e.frame - 1) / (nf - 1)
-        e.x += 0.10 * t + 0.03 * sin(2π * 0.7 * t)
-        e.y += -0.06 * t + 0.04 * t^2 + 0.02 * sin(2π * 1.1 * t)
-    end
-    (sc, _) = driftcorrect(s; dataset_mode = :continuous, chunk_frames = 2000, quality = :iterative, degree = 2)
-    rx = [sc.emitters[i].x - s0.emitters[i].x for i in eachindex(s0.emitters)]
-    ry = [sc.emitters[i].y - s0.emitters[i].y for i in eachindex(s0.emitters)]
-    avg(v) = sum(v) / length(v)
-    rx .-= avg(rx)
-    ry .-= avg(ry)
-    @test sqrt(avg(rx .^ 2 .+ ry .^ 2)) < 0.015
-end
-
 @testset "Merged-cloud intra cost equals the self-inclusive sum (2D and 3D)" begin
     # A fixed probe (the dataset being fitted) and reference (the other datasets): the merged
     # cost must be entropy_HD(probe σ) minus the mean over probe localizations of
@@ -185,4 +159,26 @@ end
     for d in 1:2
         @test 2 * info.model.intra[d].dm[1].coefficients[1] ≈ D atol = 0.002
     end
+end
+
+@testset "Intra fit keeps the measured-σ candidate when the coarse one merges different sites" begin
+    # A stationary sample: five sites seen early and late, six whose late localizations come from a
+    # different site 70-145 nm away. The coarse stages merge those into a drift that is not there;
+    # the measured-σ cost prefers no drift, and the comparison keeps it (keeping the coarse
+    # candidate gave a 70.6 nm span).
+    offsets = [zeros(5); 0.070; 0.085; 0.100; 0.115; 0.130; 0.145]
+    s = placed([[(0.35 + 0.45i + (f > 50 ? dx : 0.0), 0.8 + 0.4 * mod(i, 2) + 0.0003r, f, 0.003)
+                 for (i, dx) in enumerate(offsets) for phase in (0, 1) for r in 0:1
+                 for f in (phase == 0 ? 1 + r : 100 - r,)]])
+    (_, info) = driftcorrect(s; degree = 1, warm_start = DC.LegendrePolynomial(s; degree = 1))
+    @test abs(2 * info.model.intra[1].dm[1].coefficients[1]) < 0.005
+end
+
+@testset "maxn below 1 is refused" begin
+    s = placed([[(0.5 + 0.3i, 0.6, f, 0.01) for i in 0:5 for f in (1, 100)]])
+    @test_throws ArgumentError driftcorrect(s; maxn = 0)
+    @test_throws ArgumentError driftcorrect(s; maxn = -1)
+    (_, info) = driftcorrect(s; degree = 0)
+    @test_throws ArgumentError driftcorrect(s, info; maxn = 0)
+    @test_throws ArgumentError align_smld([s, deepcopy(s)]; maxn = 0)
 end

@@ -103,7 +103,8 @@ Extract the fitted drift model for plotting:
 traj = drift_trajectory(info.model)
 # traj.frames, traj.x, traj.y (and traj.z for 3D)
 
-# For continuous mode, chain datasets end-to-end
+# Joins the datasets' polynomials end to end and leaves out the inter shifts (in continuous
+# mode, the shift measured at each chunk boundary); the default above is the applied correction
 traj = drift_trajectory(info.model; cumulative=true)
 ```
 
