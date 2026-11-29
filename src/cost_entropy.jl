@@ -22,6 +22,30 @@ Optimized for minimal allocations - uses scalar operations in inner loops.
     return m + log(s)
 end
 
+"""
+    _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
+
+Log of a localization's neighbor sum with its own term included. In the entropy bound of
+Cnossen et al. (2021) the sum over j runs over every component, j = i too, whose term is
+exp(-KL(p_i || p_i)) = exp(0) = 1. `x[1:n]` holds -KL to the n nearest other
+localizations. The self term bounds each localization's contribution from below by 0:
+a localization with no partner nearby contributes about log(1) = 0 whatever the distance to
+its nearest unrelated neighbor, instead of -KL to that neighbor, which grows with the
+squared distance without limit and lets isolated localizations decide a drift fit.
+"""
+@inline function _logsumexp_self(x::AbstractVector{T}, n::Int) where T
+    m = zero(T)  # the self term's exponent
+    @inbounds for i in 1:n
+        xi = x[i]
+        m = ifelse(xi > m, xi, m)
+    end
+    s = exp(-m)
+    @inbounds for i in 1:n
+        s += exp(x[i] - m)
+    end
+    return m + log(s)
+end
+
 # ============================================================================
 # Entropy of localization uncertainties (H_i(D) base term)
 # ============================================================================

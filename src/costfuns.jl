@@ -223,7 +223,7 @@ function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
         return entropy_HD(σ_x, σ_y)
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N
@@ -235,7 +235,7 @@ function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
             kldiv[j] = -divKL_2D(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
         end
 
-        out += _logsumexp(kldiv, k) - log_k
+        out += _logsumexp_self(kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x, σ_y) - out / N
@@ -256,7 +256,7 @@ function entropy1_3D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
         return entropy_HD(σ_x, σ_y, σ_z)
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N
@@ -269,7 +269,7 @@ function entropy1_3D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
         end
 
-        out += _logsumexp(kldiv, k) - log_k
+        out += _logsumexp_self(kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x, σ_y, σ_z) - out / N
@@ -401,7 +401,7 @@ function costfun_entropy_intra_2D_merged(θ,
         state.rebuild_count += 1
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N_n
@@ -422,7 +422,7 @@ function costfun_entropy_intra_2D_merged(θ,
             state.kldiv[j] = -divKL_2D(xi, yi, sxi, syi, xj, yj, sxj, syj)
         end
 
-        out += _logsumexp(state.kldiv, k) - log_k
+        out += _logsumexp_self(state.kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n) - out / N_n
@@ -482,7 +482,7 @@ function costfun_entropy_intra_3D_merged(θ,
         state.rebuild_count += 1
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N_n
@@ -505,7 +505,7 @@ function costfun_entropy_intra_3D_merged(θ,
                                        xj, yj, zj, sxj, syj, szj)
         end
 
-        out += _logsumexp(state.kldiv, k) - log_k
+        out += _logsumexp_self(state.kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n, σ_z_n) - out / N_n
