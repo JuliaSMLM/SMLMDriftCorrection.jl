@@ -42,13 +42,15 @@ p(\mathbf{r}) = \frac{1}{N} \sum_{i=1}^{N} \mathcal{N}(\mathbf{r};\, \boldsymbol
 
 where ``\boldsymbol{\mu}_i`` is the measured position, ``\boldsymbol{\Sigma}_i`` is the diagonal covariance from localization uncertainty, and ``\mathbf{d}(t_i)`` is the drift at frame ``t_i``.
 
-Since the entropy of a Gaussian mixture has no closed form, we optimize a **variational upper bound**. The implementation reports the objective with a summed component-entropy term and an averaged neighbor term:
+Since the entropy of a Gaussian mixture has no closed form, we optimize a **variational upper bound**. The within-dataset (intra) fit minimizes it with a summed component-entropy term and an averaged neighbor term:
 
 ```math
-H_{\text{ub}}(\mathbf{D}) = \sum_i H_i - \frac{1}{N}\sum_i \log\!\Bigl(\frac{1}{k}\sum_{j \in \mathcal{N}_k(i)} e^{-D_{\text{KL}}(p_i \| p_j)}\Bigr)
+H_{\text{ub}}(\mathbf{D}) = \sum_i H_i - \frac{1}{N}\sum_i \log\!\Bigl(\frac{1}{k+1}\Bigl[1 + \sum_{j \in \mathcal{N}_k(i)} e^{-D_{\text{KL}}(p_i \| p_j)}\Bigr]\Bigr)
 ```
 
-where ``\mathcal{N}_k(i)`` is the set of the ``k`` nearest neighbors of localization ``i`` (see below); the neighbor sum is normalized by ``k``, the number of neighbors used. The summed first term makes `info.entropy` scale with the number of localizations; divide by `length(smld.emitters)` (``N``) for a size-independent diagnostic. Each ``H_i`` depends only on localization uncertainties and is constant during optimization. The second term depends on pairwise KL divergences between Gaussian localizations:
+where ``\mathcal{N}_k(i)`` is the set of the ``k`` nearest other localizations of localization ``i`` (see below), and the 1 is localization ``i``'s own term, ``e^{-D_{\text{KL}}(p_i \| p_i)} = e^0``: in the bound the sum runs over every component, ``j = i`` included. The neighbor sum is normalized by ``k + 1``, the number of terms used. The own term keeps each localization's contribution bounded: a localization with no partner nearby contributes about ``\log 1 = 0`` however far its nearest unrelated neighbor is. Without it (as in versions before 0.2.12) such a localization contributed ``-D_{\text{KL}}`` to that neighbor, which grows with the squared distance without limit, and on sparse data where most molecules are localized in a single burst those terms decided the intra fit.
+
+The entropy refine of the shift between datasets and the reported `info.entropy` still use the neighbor sum without the own term, normalized by ``k``. The between-dataset shift is anchored by cross-correlation and an overlap check, and continuous mode adds a boundary penalty to that cost whose weight was set for the sum without the own term. The summed first term makes `info.entropy` scale with the number of localizations; divide by `length(smld.emitters)` (``N``) for a size-independent diagnostic. Each ``H_i`` depends only on localization uncertainties and is constant during optimization. The second term depends on pairwise KL divergences between Gaussian localizations:
 
 ```math
 D_{\text{KL}}(i, j) = \frac{1}{2}\sum_{k=1}^{K} \left[\log\frac{\sigma_{j,k}^2}{\sigma_{i,k}^2} + \frac{\sigma_{i,k}^2}{\sigma_{j,k}^2} + \frac{(\mu_{i,k} - \mu_{j,k})^2}{\sigma_{j,k}^2} - 1\right]

@@ -204,13 +204,15 @@ function maybe_rebuild_neighbors!(state::NeighborState{T},
 end
 
 # ============================================================================
-# Adaptive Entropy cost functions (self-excluded neighbor indices)
+# Adaptive Entropy cost functions (neighbor indices exclude self; the intra sums add the
+# localization's own term through _logsumexp_self)
 # ============================================================================
 
 """
     entropy1_2D_adaptive(neighbor_indices, x, y, σ_x, σ_y, kldiv; divmethod)
 
-Compute entropy using pre-computed neighbor indices (self excluded).
+Compute entropy using pre-computed neighbor indices (self excluded from the indices; its
+term, exp(0) = 1, is added by `_logsumexp_self`).
 Uses matrix-stored neighbor indices (k × N) and pre-allocated kldiv buffer.
 """
 function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
@@ -635,6 +637,8 @@ function costfun_entropy_inter_2D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
+    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
+    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
@@ -738,6 +742,8 @@ function costfun_entropy_inter_3D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
+    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
+    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
