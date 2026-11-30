@@ -65,8 +65,8 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
 - `converged::Bool`: Whether convergence was achieved
-- `entropy::Float64`: Final entropy value (a sum over localizations; divide by `length(smld.emitters)` for a size-independent number)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
 
@@ -288,7 +288,7 @@ Evaluate intra-dataset Legendre drift at a specific frame across all dimensions.
 
 ### endpoint_drift
 ```julia
-endpoint_drift(intra::IntraLegendre, n_frames::Int) -> Vector
+endpoint_drift(intra::IntraLegendre) -> Vector
 ```
 Evaluate Legendre drift at the last frame of a dataset. Evaluates at t=+1 in Legendre domain.
 

@@ -76,8 +76,8 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.backend` | Computation backend (`:cpu`) |
 | `info.iterations` | Iterations completed (0 for `:fft`, 1 for `:singlepass`) |
 | `info.converged` | Whether convergence was achieved |
-| `info.entropy` | Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number |
-| `info.history` | Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`) |
+| `info.entropy` | Final entropy bound per localization, in nats (lower is sharper) |
+| `info.history` | Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`) |
 | `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`) |
 
