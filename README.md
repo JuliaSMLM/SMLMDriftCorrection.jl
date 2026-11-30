@@ -76,8 +76,8 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.backend` | Computation backend (`:cpu`) |
 | `info.iterations` | Iterations completed (0 for `:fft`, 1 for `:singlepass`) |
 | `info.converged` | Whether convergence was achieved |
-| `info.entropy` | Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number |
-| `info.history` | Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`) |
+| `info.entropy` | Final entropy bound per localization, in nats (lower is sharper) |
+| `info.history` | Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`) |
 | `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`) |
 
@@ -85,9 +85,9 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 
 1. **Intra-dataset**: For each dataset, fit Legendre polynomial drift over time via entropy minimization with adaptive KDTree neighbor rebuilding (threaded across datasets)
 2. **Inter-dataset**: Align datasets using constant shifts. Registered mode uses a cross-correlation seed, entropy refinement, and an overlap arbiter. With two datasets only the second is aligned, against the first. With three or more, every dataset including the reference is aligned against the others; a move within 30 nm of the current shift is damped by (N-1)/N (N = number of datasets) to remove the overcount from updating all datasets at once. Larger moves into another basin are applied in full. Datasets are counted only if they have localizations; an empty dataset is skipped. Continuous mode aligns consecutive-chunk boundaries by cross-correlation, with endpoint-chaining as a per-boundary fallback.
-3. **Iterative** (`:iterative` only): Repeat intra↔inter until the inter+intra parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement < 1e-4, both modes)
+3. **Iterative** (`:iterative` only): Repeat intra↔inter until the inter+intra parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/theory_workflow/) for the alignment rules.
+No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC; where the chunk is then left without a measured placement, the continuous warning names it, as a possible stage move when the refused CC overlapped beyond chance. See [Theory and Workflow](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/theory_workflow/) for the alignment rules.
 
 The Legendre polynomial basis provides better optimization conditioning than standard polynomials because the basis functions are orthogonal over the normalized time domain [-1, 1].
 
@@ -132,7 +132,7 @@ Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Sh
 ### drift_trajectory
 ```julia
 traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, inter shifts left out
 ```
 Extract drift trajectory for plotting. Returns NamedTuple with `frames`, `x`, `y` (and `z` for 3D), `dataset`.
 

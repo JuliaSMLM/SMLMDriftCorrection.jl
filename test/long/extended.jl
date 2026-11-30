@@ -68,7 +68,11 @@ using Random
     ent_HD = DC.entropy_HD(σ_x, σ_y)
     ub_ent = DC.ub_entropy(x, y, σ_x, σ_y)
     println("2D: N = $N, entropy_HD = $ent_HD, ub_entropy = $ub_ent")
-    @test ent_HD < ub_ent
+    # the bound per localization lies between the mean component entropy (the mixture's entropy is
+    # at least that) and that plus log N (no two components overlap); entropy_HD is a sum over
+    # the localizations and was compared with it before, which always passed
+    h2 = DC._component_entropy_mean(σ_x, σ_y)
+    @test h2 <= ub_ent <= h2 + log(N)
 
     # --- entropy 3D ---
     x3 = [e.x for e in smld_noisy3.emitters]
@@ -81,7 +85,8 @@ using Random
     ent_HD3 = DC.entropy_HD(σ_x3, σ_y3, σ_z3)
     ub_ent3 = DC.ub_entropy(x3, y3, z3, σ_x3, σ_y3, σ_z3)
     println("3D: N = $N3, entropy_HD = $ent_HD3, ub_entropy = $ub_ent3")
-    @test ent_HD3 < ub_ent3
+    h3 = DC._component_entropy_mean(σ_x3, σ_y3, σ_z3)
+    @test h3 <= ub_ent3 <= h3 + log(N3)
 
     # --- findshift 2D ---
     println("findshift 2D identity: N = $(length(smld_noisy.emitters))")
@@ -344,9 +349,10 @@ using Random
     # --- Test continuation (dispatch on DriftInfo) ---
     @testset "DriftInfo continuation" begin
         (smld1, info1) = DC.driftcorrect(smld_drift; quality=:singlepass)
-        (smld2, info2) = DC.driftcorrect(smld1, info1; max_iterations=2)
+        (smld2, info2) = DC.driftcorrect(smld_drift, info1; max_iterations=2)
         @test info2 isa DC.DriftInfo
-        @test info2.iterations > info1.iterations
+        @test info2.iterations >= info1.iterations
+        @test info2.iterations == length(info2.history)
         print("Continuation: $(info1.iterations) -> $(info2.iterations) iterations\n")
     end
 
@@ -665,6 +671,9 @@ using Random
         (smld_custom, info_custom) = DC.driftcorrect(smld_drift;
             auto_roi=true, σ_loc=0.015, σ_target=0.002, roi_safety_factor=1.5)
         @test info_custom isa DC.DriftInfo
+        # these settings need few enough localizations for a region to be selected (the defaults
+        # need 5,334 of these 3,789, and select only above twice that); it covers every dataset's frames
+        @test info_custom.roi_indices !== nothing
 
         # Test auto_roi with 3D data
         (smld_roi3, info_roi3) = DC.driftcorrect(smld_drift3; auto_roi=true)
@@ -774,7 +783,7 @@ using Random
                 2,       # ndims (2D)
                 [0.0, 1.0]
             )
-            function pfc_fixture(rscale)
+            function pfc_fixture(rscale; dseed = 321)
                 Random.seed!(7)
                 (truth, _) = simulate(
                     params_pfc;
@@ -782,7 +791,7 @@ using Random
                     molecule=GenericFluor(; photons=5000.0, k_on=0.05, k_off=50.0),
                     camera=IdealCamera(1:64, 1:64, 0.1)
                 )
-                Random.seed!(321)
+                Random.seed!(dseed)
                 drift = DC.LegendrePolynomial(truth; degree=2,
                                                initialize="random", rscale=rscale)
                 drift.inter[1].dm .= 0.0
@@ -790,10 +799,9 @@ using Random
             end
 
             # Apply a known random drift large enough to dominate noise, and inside what
-            # the default fit can remove on this dense fixture: rscale=0.15 (about 200 nm
-            # RMSD) corrects to under 4 nm on every seed tried, while 0.2 leaves 47-184 nm
-            # on 4 of 8 seeds and 0.3 most of the drift. The metric's floor on true data
-            # is about 0.02, so a corrected value far above that is a failed fit.
+            # the default fit can remove on this dense fixture (see "Intra capture range" below;
+            # 0.3 is past it). The metric's floor on true data is about 0.02, so a corrected
+            # value far above that is a failed fit.
             smld_pfc, smld_drifted_pfc = pfc_fixture(0.1)
 
             # Drift-correct
@@ -838,15 +846,27 @@ using Random
             @test drifted_total > corrected_total
             @test corrected_total < 0.05
 
-            truth_large, drifted_large = pfc_fixture(0.3)
-            corrected_large, _ = DC.driftcorrect(drifted_large)
-            errors_x = [c.x - t.x for (c, t) in zip(corrected_large.emitters, truth_large.emitters)]
-            errors_y = [c.y - t.y for (c, t) in zip(corrected_large.emitters, truth_large.emitters)]
-            errors_x .-= sum(errors_x) / length(errors_x)
-            errors_y .-= sum(errors_y) / length(errors_y)
-            rmsd = 1000 * sqrt((sum(abs2, errors_x) + sum(abs2, errors_y)) / length(errors_x))
-            # A fix flips this assertion; the limit is documented in Known limits.
-            @test_broken rmsd < 10
+            function corrected_rmsd_nm(rscale; dseed = 321)
+                truth_c, drifted_c = pfc_fixture(rscale; dseed)
+                corrected_c, _ = DC.driftcorrect(drifted_c)
+                errors_x = [c.x - t.x for (c, t) in zip(corrected_c.emitters, truth_c.emitters)]
+                errors_y = [c.y - t.y for (c, t) in zip(corrected_c.emitters, truth_c.emitters)]
+                errors_x .-= sum(errors_x) / length(errors_x)
+                errors_y .-= sum(errors_y) / length(errors_y)
+                return 1000 * sqrt((sum(abs2, errors_x) + sum(abs2, errors_y)) / length(errors_x))
+            end
+            # Intra capture range. The coarse-to-fine candidate of the intra fit (σ widened by
+            # 160, 80 and 40 nm, then the measured σ) captures these degree-2 drifts of 231, 249
+            # and 292 nm RMSD from driftcorrect's zero start; the measured-σ fit alone
+            # with the self term left 157, 141 and 108 nm.
+            @testset "Intra capture range: dense fixture, 230-290 nm RMSD" begin
+                for (rscale, dseed) in ((0.175, 321), (0.175, 3), (0.2, 2))
+                    @test corrected_rmsd_nm(rscale; dseed) < 10
+                end
+            end
+            # 0.3 (396 nm RMSD) is past the capture range. A fix flips this assertion; the
+            # limit is documented in Known limits.
+            @test_broken corrected_rmsd_nm(0.3) < 10
 
             # --- Inter mode ---
             res_inter = SMLMDriftCorrection.position_frame_correlation(
@@ -860,6 +880,35 @@ using Random
             @test length(res_inter.residuals_x) == length(res_inter.dataset_indices)
             @test length(res_inter.residuals_y) == length(res_inter.dataset_indices)
         end
+    end
+
+    # --- Continuous :iterative keeps a step on a chunk boundary ---
+    @testset "Continuous :iterative keeps a 60 nm step on a chunk boundary" begin
+        # Three chunks of 2000 frames, smooth drift plus a 60 nm x step at frame 2001. The chunk CC
+        # measures the step; the intra boundary prior, weighted as a log-posterior, no longer
+        # smooths it back (with the prior on the mean cost: 17.6 nm RMS, a 97 nm step left).
+        Random.seed!(11)
+        (sj0, _) = simulate(StaticSMLMConfig(; density = 2.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+                nframes = 6000, framerate = 50.0, ndims = 2, zrange = [-0.4, 0.4]);
+            pattern = Nmer2D(n = 1, d = 0.0), molecule = GenericFluor(; photons = 3000.0, k_on = 0.2, k_off = 10.0),
+            camera = IdealCamera(1:128, 1:128, 0.125))
+        sj = deepcopy(sj0)
+        for e in sj.emitters
+            t = (e.frame - 1) / (sj.n_frames - 1)
+            e.x += 0.05 * t + (e.frame > 2000 ? 0.06 : 0.0)
+            e.y += -0.04 * t
+        end
+        (sjc, _) = driftcorrect(sj; dataset_mode = :continuous, chunk_frames = 2000, quality = :iterative, degree = 2)
+        rx = [sjc.emitters[i].x - sj0.emitters[i].x for i in eachindex(sj0.emitters)]
+        ry = [sjc.emitters[i].y - sj0.emitters[i].y for i in eachindex(sj0.emitters)]
+        rx .-= sum(rx) / length(rx); ry .-= sum(ry) / length(ry)
+        rms = 1000 * sqrt(sum(rx .^ 2 .+ ry .^ 2) / length(rx))
+        fr = [e.frame for e in sj0.emitters]
+        before = findall(f -> 1800 <= f <= 2000, fr); after = findall(f -> 2001 <= f <= 2200, fr)
+        step_left = 1000 * (sum(rx[after]) / length(after) - sum(rx[before]) / length(before))
+        print("continuous boundary step: rms = $(round(rms; digits = 2)) nm, step left = $(round(step_left; digits = 2)) nm\n")
+        @test rms < 3
+        @test abs(step_left) < 5
     end
 
     # --- Continuous mode: full-sim drift recovery (CC seed) ---

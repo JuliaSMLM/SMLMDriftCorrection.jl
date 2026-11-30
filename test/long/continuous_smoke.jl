@@ -1,5 +1,5 @@
 # Continuous mode smoke: chunking and the CC-seed inter path.
-using Test, SMLMDriftCorrection, SMLMSim, Random
+using Test, SMLMDriftCorrection, SMLMSim, Random, Logging
 
 const DC = SMLMDriftCorrection
 
@@ -49,10 +49,11 @@ params_small = StaticSMLMConfig(
     @test length(sc.emitters) == length(smld_cdrift.emitters)
     @test cinfo.elapsed_s > 0
 
-    # _ccseed_inter_continuous! runs without error on a 2-chunk model and
-    # produces one inter shift per chunk.
+    # _ccseed_inter_continuous! runs without an error log on a 2-chunk model and produces one
+    # inter shift per chunk. (It may warn: this small fixture's two chunks need not share sites
+    # beyond chance.)
     ci = DC.chunk_smld(smld_small; n_chunks = 2)
     m2 = DC.LegendrePolynomial(ci.smld; degree = 2)
-    @test_nowarn DC._ccseed_inter_continuous!(m2, ci.smld)
+    @test_logs min_level = Logging.Error DC._ccseed_inter_continuous!(m2, ci.smld)
     @test length(m2.inter) == ci.smld.n_datasets
 end

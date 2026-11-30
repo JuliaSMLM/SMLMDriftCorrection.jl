@@ -13,11 +13,11 @@ Drift correction uses entropy minimization to find polynomial drift models that 
 
 `dataset_mode` selects the inter-dataset algorithm. Registered mode is **CC-primary**: a cross-correlation seed on bin-count-capped histograms is entropy-refined, and an overlap arbiter picks among {refined, CC, incumbent}. With two datasets only the second is aligned, against the first. With three or more, every dataset including the reference is aligned against the others; moves within 30 nm of the incumbent are damped by (N-1)/N (N = number of datasets) to remove the overcount from updating all datasets at once. Larger moves into another basin are applied in full. Datasets are counted only if they have localizations; an empty dataset is skipped. Continuous mode instead seeds each inter-chunk shift by cross-correlating consecutive chunks; endpoint-chaining remains a per-boundary fallback. `quality=:fft` ignores `dataset_mode` and runs registered-style CC passes.
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning.
+No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC; where the chunk is then left without a measured placement, the continuous warning names it, as a possible stage move when the refused CC overlapped beyond chance.
 
-A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
+A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where the CC neither agrees with the endpoint prediction (within 30 nm) nor overlaps the previous chunk significantly better than it and than chance, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
 
-The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement < 1e-4, both modes). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
+The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
 
 ## Types
 
@@ -65,8 +65,8 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
 - `converged::Bool`: Whether convergence was achieved
-- `entropy::Float64`: Final entropy value (a sum over localizations; divide by `length(smld.emitters)` for a size-independent number)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
 
@@ -198,16 +198,16 @@ Extract drift trajectory from fitted model for plotting.
 
 **Keywords:**
 - `dataset`: specific dataset to extract (default: all)
-- `frames`: frame range to evaluate (default: 1:n_frames)
-- `cumulative`: if true, chain datasets end-to-end showing total accumulated drift (useful for continuous mode)
+- `frames`: frame range to evaluate within each dataset (default: all of its frames; the chunks of a chunked continuous run can differ in length). With several datasets the returned `frames` are global: a dataset's frame plus the frames of all datasets before it
+- `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints; this leaves out the inter shifts (in continuous mode, the shift measured at each chunk boundary), so it is not the applied correction
 
 **Returns:** `(frames, x, y, dataset)` or `(frames, x, y, z, dataset)` for 3D
 
 **Example:**
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
-traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model)                    # fitted drift, inter + intra (any mode)
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, inter shifts left out
 ```
 
 ### position_frame_correlation
@@ -288,7 +288,7 @@ Evaluate intra-dataset Legendre drift at a specific frame across all dimensions.
 
 ### endpoint_drift
 ```julia
-endpoint_drift(intra::IntraLegendre, n_frames::Int) -> Vector
+endpoint_drift(intra::IntraLegendre) -> Vector
 ```
 Evaluate Legendre drift at the last frame of a dataset. Evaluates at t=+1 in Legendre domain.
 
@@ -374,9 +374,9 @@ ub_entropy(x, y, σ_x, σ_y; maxn=200, divmethod="KL") -> Real
 ub_entropy(x, y, z, σ_x, σ_y, σ_z; maxn=200, divmethod="KL") -> Real
 ub_entropy(r::Matrix, σ::Matrix; maxn=200, divmethod="KL") -> Real
 ```
-Upper bound on entropy using k-nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
+Upper bound on the entropy of the localizations' Gaussian mixture, per localization, using each localization's own term and its k nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
 
-**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`
+**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`. The value is an upper bound only with `"KL"`; the others evaluate the same expression with another divergence.
 
 ## Cross-Correlation Functions
 
@@ -416,7 +416,7 @@ findintra!(intra::AbstractIntraDrift, smld::SMLD, dataset::Int, maxn::Int; skip_
 Optimize intra-dataset drift using entropy minimization with adaptive KDTree rebuilding.
 
 **Keywords:**
-- `skip_init=false`: If true, skip random initialization (use when warmstarted externally)
+- `skip_init=false`: If true, keep the coefficients `intra` holds (use when warm-started externally) instead of starting at zero
 
 ### findinter!
 ```julia
@@ -488,7 +488,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 ```julia
 config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
 (smld_corrected, info) = driftcorrect(smld, config)
-traj = drift_trajectory(info.model; cumulative=true)
+traj = drift_trajectory(info.model)  # includes the shift measured at each chunk boundary
 ```
 
 ### Warm Start from Previous Result

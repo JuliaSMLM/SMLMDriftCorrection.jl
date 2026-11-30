@@ -10,7 +10,7 @@ module SMLMDriftCorrection
 
 using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d
 using LinearAlgebra: LinearAlgebra, norm
-using NearestNeighbors: NearestNeighbors, KDTree, knn, nn
+using NearestNeighbors: NearestNeighbors, KDTree, inrange, knn, nn
 using Optim: Optim, BFGS, optimize
 using SMLMData: SMLMData, AbstractSMLMConfig, AbstractSMLMInfo, BasicSMLD, Emitter2D,
     Emitter2DFit, Emitter3D, Emitter3DFit, IdealCamera, SMLD

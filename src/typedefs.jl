@@ -136,10 +136,10 @@ Supports warm start via `info.model`.
 - `model::LegendrePolynomial`: Fitted drift model (intra + inter)
 - `elapsed_s::Float64`: Wall time in seconds
 - `backend::Symbol`: Computation backend (`:cpu`)
-- `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative)
+- `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative); a continuation (`driftcorrect(smld, info)`) counts the model it was given as 1 and adds its kept passes
 - `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
-- `entropy::Float64`: Final entropy value after correction. A sum over localizations, so it scales with their number; divide by `length(smld.emitters)` for a size-independent number
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `entropy::Float64`: Final entropy bound after correction, per localization, in nats (lower is sharper): the mean entropy of the localizations' Gaussians minus the mean neighbor term (see the theory page)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`), each on the data and `maxn` of the call (with `auto_roi`, on the region the fit used; `entropy` is on the corrected output); a continuation's history starts at the entropy of the model it was given; a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
 - `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
@@ -156,7 +156,7 @@ Supports warm start via `info.model`.
 info.converged    # check convergence
 info.entropy      # final value
 info.elapsed_s    # timing
-info.history      # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
+info.history      # entropy after the singlepass start and each kept iteration (:iterative only; empty otherwise)
 info.roi_indices  # ROI used for estimation (nothing if auto_roi=false)
 info.residual_correlation.intra_summary.mean_abs_corr_y  # overall residual
 info.residual_correlation.intra_per_dataset[5].corr_y    # dataset 5 residual

@@ -3,12 +3,20 @@
 # with the population k-d tree that counts local density, and the overlap arbiter.
 
 """
-Per-localization inlier flags of a dataset (after applying `inter`): `true` where the
-localization lies within `radius` (μm) of a consensus localization in `tree`. The mean
-is `_overlap_score`; the flags let two shifts be compared on the localizations they
-disagree about (`_overlap_leads`).
+Per-localization inlier flags of a dataset (after applying `inter`), at the level of sites
+(`site = true`, default): `true` where the localization, or another localization of the same
+dataset within `_OCC_SEP` of it, lies within `radius` (μm) of a consensus localization in
+`tree`. A site covered by the shift then counts whole in `_occupancy`, also where some of its
+localizations miss the radius or unmatched localizations lie near it: with each localization
+flagged alone, unmatched localizations within 30 nm of 20 matched sites cut their weight to
+2.5 sites, eight isolated sites at a 3 μm shift scored 8, and `:fft` applied the 3 μm. The
+flags grow with the plain ones, so occupancy stays monotone in them. `site = false` flags
+each localization alone (the stage-move diagnostic reports its fraction of localizations).
+The flags let two shifts be compared on the localizations they disagree about
+(`_overlap_leads`).
 """
-function _overlap_inliers(sd::SMLD, inter::Vector{Float64}, tree, radius::Float64, n_dims::Int)
+function _overlap_inliers(sd::SMLD, inter::Vector{Float64}, tree, radius::Float64, n_dims::Int;
+                          site::Bool = true)
     flags = falses(length(sd.emitters))
     pt = zeros(Float64, n_dims)
     for (i, e) in enumerate(sd.emitters)
@@ -18,7 +26,59 @@ function _overlap_inliers(sd::SMLD, inter::Vector{Float64}, tree, radius::Float6
         _, dists = knn(tree, pt, 1)
         flags[i] = dists[1] < radius
     end
-    return flags
+    (site && any(flags) && !all(flags)) || return flags
+    # localizations within _OCC_SEP of a flagged one, in the dataset's own coordinates
+    own(e) = n_dims == 2 ? Float64[e.x, e.y] : Float64[e.x, e.y, e.z]
+    hit = findall(flags)
+    tree_hit = KDTree(reduce(hcat, [own(sd.emitters[i]) for i in hit]); leafsize = 10)
+    out = copy(flags)
+    for i in findall(.!flags)
+        _, d = knn(tree_hit, own(sd.emitters[i]), 1)
+        out[i] = d[1] <= _OCC_SEP
+    end
+    return out
+end
+
+"""
+Precision-scaled overlap of each localization of `sd` (after applying `inter`) with its
+nearest localization in `ref` (`tree` over `ref`'s coordinates): the Gaussian overlap
+exp(-½ Σ_k d_k² / (σ_k² + σ_ref,k²)) where that neighbor lies within `_CC_VERIFY_RADIUS`,
+else 0. The soft counterpart of `_overlap_inliers`: two placements within the overlap radius
+of each other match the same localizations, and this ranks them on the scale of the
+localization precision.
+"""
+function _soft_overlap(sd::SMLD, inter::Vector{Float64}, ref::SMLD, tree, n_dims::Int)
+    s = zeros(length(sd.emitters))
+    pt = zeros(Float64, n_dims)
+    for (i, e) in enumerate(sd.emitters)
+        pt[1] = e.x - inter[1]
+        pt[2] = e.y - inter[2]
+        n_dims == 3 && (pt[3] = e.z - inter[3])
+        idx, dists = knn(tree, pt, 1)
+        dists[1] < _CC_VERIFY_RADIUS || continue
+        r = ref.emitters[idx[1]]
+        q = (pt[1] - r.x)^2 / max(e.σ_x^2 + r.σ_x^2, 1e-12) +
+            (pt[2] - r.y)^2 / max(e.σ_y^2 + r.σ_y^2, 1e-12)
+        n_dims == 3 && (q += (pt[3] - r.z)^2 / max(e.σ_z^2 + r.σ_z^2, 1e-12))
+        s[i] = exp(-q / 2)
+    end
+    return s
+end
+
+"""
+Whether placement `a` of `sd` leads placement `b` in precision-scaled overlap with `ref`
+(`_soft_overlap`, `tree` over `ref`): `_overlap_leads`'s McNemar statistic with each
+localization's difference in score in place of its discordance, weighted by
+`_occupancy_weights`, above `z`. For scores of 0 and 1 it is `_overlap_leads`.
+"""
+function _soft_leads(sd::SMLD, a::Vector{Float64}, b::Vector{Float64}, ref::SMLD, tree, n_dims::Int;
+                     z::Float64 = _TIE_Z)
+    sa = _soft_overlap(sd, a, ref, tree, n_dims)
+    sb = _soft_overlap(sd, b, ref, tree, n_dims)
+    w = _occupancy_weights(sd, sa .!= sb)
+    nb = sum(w .* max.(sa .- sb, 0.0); init = 0.0)
+    nc = sum(w .* max.(sb .- sa, 0.0); init = 0.0)
+    return nb + nc > 0 && nb - nc > z * sqrt(nb + nc) + _OCC_ATOL
 end
 
 "Separation (μm) within which two localizations count as one site in `_occupancy`."
@@ -234,7 +294,12 @@ end
 "Significance (`_overlap_leads` z) of the winner's site-level lead above which entropy cannot override it."
 const _TIE_Z = 2.0
 
-"Relative tolerance within which two entropy costs count as equal (`_arbitrate`)."
+"""
+Relative tolerance within which two entropy costs count as equal (`_arbitrate`). The costs it
+compares are shift-dependent means (`_arbiter_cost` and `align_smld` subtract the σ-only
+offset); before 0.2.11 they carried an offset summed over the localizations, which widened the
+tie window with their number (at 25,000 sites a 20 nm better shift counted as a tie).
+"""
 const _COST_RTOL = 1e-10
 
 """
@@ -289,11 +354,16 @@ function _arbiter_cost(model::LegendrePolynomial, smld::SMLD, snap::SMLD, d::Int
     return function (θ)
         if setup[] === nothing
             scratch = InterShift(nDims(smld), zeros(nDims(smld)))
-            setup[] = _inter_entropy_cost(model, smld, snap, d, others, maxn, scratch)
+            em = [e for e in smld.emitters if e.dataset == d]
+            σx = Float64[e.σ_x for e in em]; σy = Float64[e.σ_y for e in em]
+            c0 = nDims(smld) == 3 ? entropy_HD(σx, σy, Float64[e.σ_z for e in em]) : entropy_HD(σx, σy)
+            setup[] = (_inter_entropy_cost(model, smld, snap, d, others, maxn, scratch), c0)
         end
-        (cost, state, _) = setup[]
+        ((cost, state, _), c0) = setup[]
         state.needs_initial_build = true
-        return cost(Float64.(θ))
+        # the shift-dependent part: the cost less its σ-only offset, a sum over the dataset's
+        # localizations that would scale the tie tolerance with their number
+        return cost(Float64.(θ)) - c0
     end
 end
 

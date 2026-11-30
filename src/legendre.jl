@@ -113,19 +113,6 @@ function theta2intra!(p::IntraLegendre, θ::Vector{<:Real})
 end
 
 """
-Initialize Legendre coefficients with random values.
-Called by findintra! before optimization.
-"""
-function initialize_random!(p::IntraLegendre, rscale::Real, nframes::Int)
-    for jj = 1:p.ndims
-        n_coeffs = p.dm[jj].degree
-        # For Legendre, coefficients don't need frame-scaling
-        # because basis functions are already normalized to [-1, 1]
-        p.dm[jj].coefficients = rscale * randn(n_coeffs)
-    end
-end
-
-"""
     LegendrePolynomial
 
 Combined intra + inter Legendre drift model.
@@ -210,14 +197,75 @@ function evaluate_drift(intra::IntraLegendre, frame::Int)
 end
 
 """
-    endpoint_drift(intra::IntraLegendre, n_frames::Int)
+    _frame_count(intra::IntraLegendre) -> Int
 
-Evaluate Legendre drift at the endpoint (last frame) of a dataset.
-Note: For Legendre, this evaluates at t=+1.
+Frames of the dataset `intra` models: its polynomials map frames `1:_frame_count(intra)`
+to [-1, 1]. Equal to the SMLD's `n_frames` except for the chunks of a chunked continuous
+run, which each keep their own count (`_set_frame_counts!`).
 """
-function endpoint_drift(intra::IntraLegendre, n_frames::Int)
-    return evaluate_drift(intra, n_frames)
+_frame_count(intra::IntraLegendre) = intra.dm[1].n_frames
+
+"""
+    _set_frame_counts!(model::LegendrePolynomial, counts::Vector{Int}) -> model
+
+Normalize dataset `n`'s polynomials over its own frames, `1:counts[n]`. `chunk_smld` gives
+every chunk of a dataset the same number of frames except the last, which takes the
+remainder, so the chunks of one acquisition can differ in length.
+"""
+function _set_frame_counts!(model::LegendrePolynomial, counts::Vector{Int})
+    length(counts) == model.ndatasets ||
+        throw(DimensionMismatch("$(length(counts)) frame counts for $(model.ndatasets) datasets"))
+    for n in 1:model.ndatasets, p in model.intra[n].dm
+        p.n_frames = counts[n]
+    end
+    return model
 end
+
+"""
+    _rebase_frame_counts!(model::LegendrePolynomial, counts::Vector{Int}) -> model
+
+Re-express dataset `n`'s polynomials over frames `1:counts[n]` without changing the drift at
+any frame. A polynomial in the old normalized time is a polynomial of the same degree in the
+new one; its Legendre coefficients are solved exactly from `degree + 1` points, and the
+constant term (which the intra model has no place for) moves into `inter[n]`, so
+`inter[n] + intra[n](f)` is unchanged at every frame. Unlike `_set_frame_counts!`, which
+reinterprets the coefficients (right for a warm start, which only seeds a fit), this keeps a
+fitted model's correction.
+"""
+function _rebase_frame_counts!(model::LegendrePolynomial, counts::Vector{Int})
+    length(counts) == model.ndatasets ||
+        throw(DimensionMismatch("$(length(counts)) frame counts for $(model.ndatasets) datasets"))
+    tnorm(f, n) = n <= 1 ? 0.0 : 2 * (f - 1) / (n - 1) - 1
+    for n in 1:model.ndatasets, (d, p) in enumerate(model.intra[n].dm)
+        new, old, deg = counts[n], p.n_frames, p.degree
+        new == old && continue
+        drift(f) = sum((p.coefficients[k] * Pl(tnorm(f, old), k) for k in 1:deg); init = 0.0)
+        if deg == 0
+            p.n_frames = new
+        elseif new <= 1
+            model.inter[n].dm[d] += drift(1.0)
+            fill!(p.coefficients, 0.0)
+            p.n_frames = new
+        else
+            ts = range(-1.0, 1.0; length = deg + 1)
+            vals = [drift((t + 1) * (new - 1) / 2 + 1) for t in ts]
+            c = [Pl(t, k) for t in ts, k in 0:deg] \ vals
+            model.inter[n].dm[d] += c[1]
+            p.coefficients = c[2:end]
+            p.n_frames = new
+        end
+    end
+    return model
+end
+
+"""
+    endpoint_drift(intra::IntraLegendre[, n_frames::Int])
+
+Evaluate Legendre drift at the endpoint of a dataset: by default its own last frame
+(`_frame_count`), where t = +1 (t = 0 for a one-frame dataset).
+"""
+endpoint_drift(intra::IntraLegendre) = evaluate_drift(intra, _frame_count(intra))
+endpoint_drift(intra::IntraLegendre, n_frames::Int) = evaluate_drift(intra, n_frames)
 
 """
     startpoint_drift(intra::IntraLegendre)
@@ -225,8 +273,4 @@ end
 Evaluate Legendre drift at the startpoint (frame 1) of a dataset.
 Note: For Legendre, this evaluates at t=-1, which is NOT zero.
 """
-function startpoint_drift(intra::IntraLegendre)
-    # Frame 1 - need n_frames from the polynomial itself
-    n_frames = intra.dm[1].n_frames
-    return evaluate_drift(intra, 1)
-end
+startpoint_drift(intra::IntraLegendre) = evaluate_drift(intra, 1)

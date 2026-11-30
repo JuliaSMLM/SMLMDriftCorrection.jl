@@ -106,7 +106,7 @@ function _compute_local_residuals(x::Vector{Float64}, y::Vector{Float64},
     end
 
     kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, k + 1, true)  # k+1 because first is self
+    idxs, _ = knn(kdtree, data, k + 1, true)  # k + 1: the query is among them
 
     inv_k = 1.0 / k
 
@@ -115,8 +115,11 @@ function _compute_local_residuals(x::Vector{Float64}, y::Vector{Float64},
         sum_x = 0.0
         sum_y = 0.0
         sum_z = 0.0
-        for j in 1:k
-            nb = idx_i[j + 1]  # skip self at index 1
+        j = 0
+        for nb in idx_i  # skip the query by identity (coincident points can come first)
+            j == k && break
+            nb == i && continue
+            j += 1
             sum_x += x[nb]
             sum_y += y[nb]
             if is_3d

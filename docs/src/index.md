@@ -193,7 +193,7 @@ Pass the original, uncorrected `smld` with its `info1`. Continuation reuses the 
 The modes use different inter-dataset algorithms; see Dataset Modes in [Theory and Workflow](@ref "Theory and Workflow"). `quality=:fft` ignores `dataset_mode`.
 
 - **`:registered`** (default): datasets are independent acquisitions (CC-primary inter alignment).
-- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). Use `drift_trajectory(info.model; cumulative=true)` for plotting accumulated drift.
+- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). `drift_trajectory(info.model)` plots the fitted drift of each chunk, including the shift at each chunk boundary (`cumulative=true` joins the chunks' polynomial endpoints and leaves those shifts out); at frames without localizations it shows the extrapolated polynomial.
 
 ## Algorithm
 
@@ -203,9 +203,9 @@ The algorithm uses **entropy minimization** (Cnossen et al., 2021) with **Legend
 
 2. **Inter-dataset**: Align datasets using constant shifts. Registered mode uses a cross-correlation seed, entropy refinement, and an overlap arbiter. With two datasets only the second is aligned, against the first. With three or more, every dataset including the reference is aligned against the others; a move within 30 nm of the current shift is damped by (N-1)/N (N = number of datasets) to remove the overcount from updating all datasets at once. Larger moves into another basin are applied in full. Datasets are counted only if they have localizations; an empty dataset is skipped. Continuous mode aligns consecutive-chunk boundaries by cross-correlation, with endpoint-chaining as a per-boundary fallback.
 
-3. **Iterative** (`:iterative` quality only): Repeat intra↔inter until the inter and intra parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement < 1e-4, both modes).
+3. **Iterative** (`:iterative` quality only): Repeat intra↔inter until the inter and intra parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy).
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](@ref "Theory and Workflow") for the alignment rules.
+No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC; where the chunk is then left without a measured placement, the continuous warning names it, as a possible stage move when the refused CC overlapped beyond chance. See [Theory and Workflow](@ref "Theory and Workflow") for the alignment rules.
 
 The Legendre polynomial basis provides better optimization conditioning than standard polynomials because the basis functions are orthogonal over the normalized time domain [-1, 1].
 

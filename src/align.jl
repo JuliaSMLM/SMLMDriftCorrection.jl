@@ -78,6 +78,8 @@ function align_smld(smlds::Vector{<:SMLD}, config::AlignConfig)
 
     N = length(smlds)
     N >= 2 || error("align_smld requires at least 2 SMLDs, got $N")
+    config.maxn >= 1 ||
+        throw(ArgumentError("maxn must be at least 1 (neighbors per localization), got $(config.maxn)"))
 
     # Validate all have emitters
     for i in 1:N
@@ -234,7 +236,7 @@ end
 function _align_fft!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
     Threads.@threads for i in 2:N
-        shifts[i] = findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT)
+        shifts[i] = _cc_shift(smlds[1], smlds[i]; histbinsize=config.histbinsize)
     end
 end
 
@@ -282,7 +284,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
 
         # CC initial guess
         θ_cc = zeros(Float64, ndims_ref)
-        cc_result = Float64.(findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT))
+        cc_result = _cc_shift(smlds[1], smlds[i]; histbinsize=config.histbinsize)
         if !_cc_too_far(cc_result)
             θ_cc = cc_result
         end
@@ -344,9 +346,11 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             entropy_cost(θ0)
             state.allow_rebuild = false
         end
+        # the arbiter compares the shift-dependent part (`_COST_RTOL`): the cost less its σ-only offset
+        c0 = ndims_ref == 2 ? entropy_HD(σ_x_i, σ_y_i) : entropy_HD(σ_x_i, σ_y_i, σ_z_i)
         cost = θ -> begin
             state.needs_initial_build = true
-            entropy_cost(θ)
+            entropy_cost(θ) - c0
         end
         shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
                                   tree_ref, ndims_ref, cost)
