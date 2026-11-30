@@ -68,7 +68,11 @@ using Random
     ent_HD = DC.entropy_HD(σ_x, σ_y)
     ub_ent = DC.ub_entropy(x, y, σ_x, σ_y)
     println("2D: N = $N, entropy_HD = $ent_HD, ub_entropy = $ub_ent")
-    @test ent_HD < ub_ent
+    # the bound per localization lies between the mean component entropy (the mixture's entropy is
+    # at least that) and that plus log N (no two components overlap); entropy_HD is a sum over
+    # the localizations and was compared with it before, which always passed
+    h2 = DC._component_entropy_mean(σ_x, σ_y)
+    @test h2 <= ub_ent <= h2 + log(N)
 
     # --- entropy 3D ---
     x3 = [e.x for e in smld_noisy3.emitters]
@@ -81,7 +85,8 @@ using Random
     ent_HD3 = DC.entropy_HD(σ_x3, σ_y3, σ_z3)
     ub_ent3 = DC.ub_entropy(x3, y3, z3, σ_x3, σ_y3, σ_z3)
     println("3D: N = $N3, entropy_HD = $ent_HD3, ub_entropy = $ub_ent3")
-    @test ent_HD3 < ub_ent3
+    h3 = DC._component_entropy_mean(σ_x3, σ_y3, σ_z3)
+    @test h3 <= ub_ent3 <= h3 + log(N3)
 
     # --- findshift 2D ---
     println("findshift 2D identity: N = $(length(smld_noisy.emitters))")
