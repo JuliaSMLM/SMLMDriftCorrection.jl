@@ -416,7 +416,7 @@ findintra!(intra::AbstractIntraDrift, smld::SMLD, dataset::Int, maxn::Int; skip_
 Optimize intra-dataset drift using entropy minimization with adaptive KDTree rebuilding.
 
 **Keywords:**
-- `skip_init=false`: If true, skip random initialization (use when warmstarted externally)
+- `skip_init=false`: If true, keep the coefficients `intra` holds (use when warm-started externally) instead of starting at zero
 
 ### findinter!
 ```julia
