@@ -20,15 +20,20 @@ rows(A) = [A[d, :] for d in axes(A, 1)]
         N, k = 70, 5
         C = rand(rng, nd, N); σC = 0.005 .+ 0.015 .* rand(rng, nd, N)
         # mean over i of the K-dimensional Gaussian entropy, minus the mean of
-        # log((1 + sum over the k nearest others of exp(-KL)) / (k + 1))
+        # log((1 + sum over the k nearest others of exp(-KL)) / N)
         h = sum((nd / 2) * log(2π * ℯ) + sum(log.(σC[:, i])) for i in 1:N) / N
-        t = sum(log((1 + sum(exp(-kl(C, σC, i, j)) for j in nearest(C, i, k))) / (k + 1)) for i in 1:N) / N
+        t = sum(log((1 + sum(exp(-kl(C, σC, i, j)) for j in nearest(C, i, k))) / N) for i in 1:N) / N
         @test DC.ub_entropy(rows(C)..., rows(σC)...; maxn = k) ≈ h - t rtol = 1e-12
     end
     # three coincident identical Gaussians: the mixture is one Gaussian, entropy log(2πe σ²) in 2D
     # (before 0.2.11 the value was -9.56, below the mixture's -6.37)
     σ = fill(0.01, 3); z = zeros(3)
     @test DC.ub_entropy(z, z, σ, σ; maxn = 2) ≈ log(2π * ℯ * 0.01^2) rtol = 1e-12
+    # 101 coincident Gaussians at each of two centers 1 μm apart, maxn = 100 (each localization's
+    # neighbors all at its own center): the mixture's entropy is log(2πe σ²) + log 2, and the
+    # truncated bound with the mixture weight 1/N gives it (with 1/(k + 1) it gave log(2πe σ²))
+    σ = fill(0.01, 202); x = [fill(0.0, 101); fill(1.0, 101)]; y = zeros(202)
+    @test DC.ub_entropy(x, y, σ, σ; maxn = 100) ≈ log(2π * ℯ * 0.01^2) + log(2) rtol = 1e-12
 end
 
 @testset "The inter refine keeps the neighbor sum without the own term" begin
@@ -81,17 +86,20 @@ function three_datasets(k_on)
     return DC.applydrift(truth, drift)
 end
 
-@testset ":iterative runs while passes lower the entropy, and keeps only those" begin
-    # Three registered datasets. Sparse (about 140 localizations): the first pass raised the
-    # entropy, and before 0.2.11 that pass was kept and reported as converged. Denser (about 1600):
-    # the second pass still lowers the drift-dependent entropy by 1e-3 of itself, and before 0.2.11
-    # the loop stopped after the first pass whatever the improvement.
-    for (k_on, min_history) in ((0.05, 1), (0.5, 3))
+@testset ":iterative runs while passes lower the entropy" begin
+    # Three datasets. Sparse (about 140 localizations): the first pass raised the entropy, and
+    # before 0.2.11 that pass was kept whole and reported as converged. Denser (about 1600),
+    # registered: the second pass still lowers the drift-dependent entropy by 1e-3 of itself, and
+    # before 0.2.11 the loop stopped after the first pass whatever the improvement.
+    for mode in (:registered, :continuous), k_on in (0.05, 0.5)
+        min_history = mode == :registered && k_on == 0.5 ? 3 : 1
         s = three_datasets(k_on)
-        (_, info) = driftcorrect(s; quality = :iterative)
+        (_, info) = driftcorrect(s; quality = :iterative, dataset_mode = mode)
         @test info.converged
         @test length(info.history) >= min_history
-        @test issorted(info.history; rev = true)
+        # continuous: a pass that raises the entropy is undone. Registered: the arbiter's
+        # shifts stand, so only the history before the last entry must fall.
+        @test issorted(mode == :continuous ? info.history : info.history[1:end-1]; rev = true)
         # the returned model is the one whose entropy the history ends with
         @test info.entropy ≈ info.history[end] rtol = 1e-12
         # iterations counts the singlepass start and the kept passes, as the history does
@@ -99,17 +107,42 @@ end
     end
 end
 
+@testset "Registered :iterative keeps the arbiter's shift when the entropy prefers another" begin
+    # 40 sites on a 500 nm grid at 2 nm precision, the second dataset 20 nm to the right inside the
+    # same 50 nm bins, plus one spot localized 60 times per dataset at the same place: :fft
+    # measures 0 nm; the arbiter's refine finds 20 nm, which the merged-cloud entropy (dominated by
+    # the spot) rates worse. Continuing the :fft result undid the 20 nm pass (Codex review round 6).
+    em = Emitter2DFit{Float64}[]
+    for d in 1:2, i in 0:7, j in 0:4
+        push!(em, Emitter2DFit{Float64}(0.6 + 0.5i + (d == 2 ? 0.020 : 0.0), 0.6 + 0.5j, 1000.0, 10.0,
+                                        0.002, 0.002, 0.0, 0.0; σ_xy = 0.0, frame = 1, dataset = d))
+    end
+    for d in 1:2, r in 1:60
+        push!(em, Emitter2DFit{Float64}(2.3, 2.9, 1000.0, 10.0, 0.002, 0.002, 0.0, 0.0;
+                                        σ_xy = 0.0, frame = r, dataset = d))
+    end
+    s = BasicSMLD(em, IdealCamera(1:64, 1:64, 0.1), 60, 2, Dict{String, Any}())
+    (_, ifft) = driftcorrect(s; quality = :fft, degree = 0)
+    (_, isp) = driftcorrect(s; degree = 0)
+    (_, icont) = driftcorrect(s, ifft; max_iterations = 2)
+    shift(i) = 1000 * (i.model.inter[2].dm[1] - i.model.inter[1].dm[1])
+    @test abs(shift(ifft)) < 1
+    @test shift(isp) ≈ 20 atol = 0.5
+    @test shift(icont) ≈ 20 atol = 0.5
+end
+
 @testset "Continuation compares each pass with its own starting entropy" begin
     s = three_datasets(0.05)
     # a :singlepass result has no history: the first continued pass is compared with the
     # starting model's entropy (before 0.2.11 a rise was kept)
-    (_, i1) = driftcorrect(s; degree = 2)
+    (_, i1) = driftcorrect(s; degree = 2, dataset_mode = :continuous)
     (_, i2) = driftcorrect(s, i1; max_iterations = 2)
+    @test i2.history[1] ≈ i1.entropy rtol = 1e-12
     @test issorted(i2.history; rev = true)
     @test i2.entropy ≈ i2.history[end] rtol = 1e-12
     # a result fit with another maxn: its history is not comparable, the baseline is recomputed
     # (before, a real improvement was rejected against the old maxn's value)
     (_, i3) = driftcorrect(s; quality = :iterative, maxn = 1)
     (_, i4) = driftcorrect(s, i3; maxn = 100, max_iterations = 2)
-    @test i4.entropy ≈ i4.history[end] rtol = 1e-12
+    @test i4.iterations == length(i4.history)
 end

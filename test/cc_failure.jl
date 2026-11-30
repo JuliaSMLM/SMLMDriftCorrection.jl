@@ -284,6 +284,15 @@ end
     @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 1), counts) == [2]
     # dataset 1 seen only in the first half of its frames, dataset 2 throughout
     @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 2 || 2e.frame <= s.n_frames), counts) == [1]
+
+    # Codex review round 6: in 2000 frames, localizations at frames 901, 950 and 1000 (all in one
+    # twentieth of the frames), the region holding only those at frame 950. One frame cannot fix
+    # a slope: a degree-1 fit left 79 nm between the frames outside the region.
+    em1(f) = Emitter2DFit{Float64}(1.0, 1.0, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1)
+    full = BasicSMLD([em1(f) for f in (901, 950, 1000) for _ in 1:4], s.camera, 2000, 1, Dict{String,Any}())
+    roi1 = BasicSMLD([em1(950) for _ in 1:4], s.camera, 2000, 1, Dict{String,Any}())
+    @test DC._roi_frame_gaps(full, roi1, [2000]; min_frames = 2) == [1]
+    @test DC._roi_frame_gaps(full, full, [2000]; min_frames = 2) == Int[]
 end
 
 @testset "A refused camera field throws without an error record" begin

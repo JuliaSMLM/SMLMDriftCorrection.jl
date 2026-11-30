@@ -344,9 +344,10 @@ using Random
     # --- Test continuation (dispatch on DriftInfo) ---
     @testset "DriftInfo continuation" begin
         (smld1, info1) = DC.driftcorrect(smld_drift; quality=:singlepass)
-        (smld2, info2) = DC.driftcorrect(smld1, info1; max_iterations=2)
+        (smld2, info2) = DC.driftcorrect(smld_drift, info1; max_iterations=2)
         @test info2 isa DC.DriftInfo
-        @test info2.iterations > info1.iterations
+        @test info2.iterations >= info1.iterations
+        @test info2.iterations == length(info2.history)
         print("Continuation: $(info1.iterations) -> $(info2.iterations) iterations\n")
     end
 
@@ -646,6 +647,7 @@ using Random
         # Use smaller tolerance since we have more localizations than needed
         (smld_roi, info_roi) = DC.driftcorrect(smld_drift; auto_roi=true, verbose=1)
         @test info_roi isa DC.DriftInfo
+        @test info_roi.roi_indices !== nothing   # the region was used (it covers every dataset's frames)
         @test info_roi.elapsed_s > 0
 
         # Compare with auto_roi=false (should be similar accuracy, different speed)
@@ -848,7 +850,7 @@ using Random
             end
             # Intra capture range. The coarse-to-fine candidate of the intra fit (σ widened by
             # 160, 80 and 40 nm, then the measured σ) captures these degree-2 drifts of 231, 249
-            # and 292 nm RMSD from driftcorrect's small random start; the measured-σ fit alone
+            # and 292 nm RMSD from driftcorrect's zero start; the measured-σ fit alone
             # with the self term left 157, 141 and 108 nm.
             @testset "Intra capture range: dense fixture, 230-290 nm RMSD" begin
                 for (rscale, dseed) in ((0.175, 321), (0.175, 3), (0.2, 2))

@@ -45,14 +45,17 @@ const DC = SMLMDriftCorrection
     # a frame range is clipped to each chunk's own frames
     @test drift_trajectory(m; frames = 331:335).frames == [331:333; 664:666; 997:1001]
 
-    # Continuation keeps the model's own frame counts: its coefficients are defined on them. A
-    # model from before 0.2.11 has the longest chunk's count on every chunk; resetting the counts
-    # moved its correction before any fit.
+    # A model from before 0.2.11 has the longest chunk's count on every chunk. Continuation
+    # re-expresses its polynomials over each chunk's own frames without changing the drift at any
+    # frame (resetting the counts moved its correction before any fit; keeping them left the
+    # trajectory 1005 frames long and the chunk ends past the chunks).
     old = deepcopy(info)
     DC._set_frame_counts!(old.model, fill(335, 3))
     (_, i0) = driftcorrect(smld, old; max_iterations = 0)
-    @test [DC._frame_count(i0.model.intra[n]) for n in 1:3] == fill(335, 3)
-    @test i0.model.intra[1].dm[1].coefficients == old.model.intra[1].dm[1].coefficients
+    @test [DC._frame_count(i0.model.intra[n]) for n in 1:3] == [333, 333, 335]
+    @test all(DC.drift_at_frame(i0.model, n, f) ≈ DC.drift_at_frame(old.model, n, f)
+              for n in 1:3 for f in (1, 100, 333))
+    @test length(drift_trajectory(i0.model).frames) == 1001
 
     # A warm start takes the input's frame counts. This model seeding three registered datasets
     # of 335 frames threw a DomainError at frame 334 of the first.
@@ -69,6 +72,10 @@ const DC = SMLMDriftCorrection
     (_, il) = driftcorrect(smld; warm_start = is.model)
     @test DC._frame_count(il.model.intra[1]) == 1001 && il.model.n_frames == 1001
     @test driftcorrect(smld, il; max_iterations = 1)[2] isa DriftInfo
-    # a warm start must match the input's datasets and dimensions
-    @test_throws ArgumentError driftcorrect(smld; warm_start = m)
+    # a warm start for another number of datasets seeds the datasets both have
+    (_, i3) = driftcorrect(smld; warm_start = m, quality = :fft)
+    @test i3.model.ndatasets == 1 && DC._frame_count(i3.model.intra[1]) == 1001
+    @test i3.model.intra[1].dm[1].coefficients == m.intra[1].dm[1].coefficients
+    # one of other spatial dimensions is refused
+    @test_throws ArgumentError driftcorrect(smld; warm_start = DC.LegendrePolynomial(3, 1, 1001))
 end
