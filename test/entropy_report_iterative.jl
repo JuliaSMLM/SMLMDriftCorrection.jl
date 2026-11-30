@@ -109,9 +109,10 @@ end
 
 @testset "Registered :iterative keeps the arbiter's shift when the entropy prefers another" begin
     # 40 sites on a 500 nm grid at 2 nm precision, the second dataset 20 nm to the right inside the
-    # same 50 nm bins, plus one spot localized 60 times per dataset at the same place: :fft
-    # measures 0 nm; the arbiter's refine finds 20 nm, which the merged-cloud entropy (dominated by
-    # the spot) rates worse. Continuing the :fft result undid the 20 nm pass (Codex review round 6).
+    # same 50 nm bins, plus one spot localized 60 times per dataset at the same place. The
+    # merged-cloud entropy (dominated by the spot) rates 0 nm better than the 20 nm the arbiter
+    # finds. Continuing a model at 0 nm (the :fft result before its shifts were resolved below the
+    # histogram bin) undid the 20 nm pass (Codex review round 6).
     em = Emitter2DFit{Float64}[]
     for d in 1:2, i in 0:7, j in 0:4
         push!(em, Emitter2DFit{Float64}(0.6 + 0.5i + (d == 2 ? 0.020 : 0.0), 0.6 + 0.5j, 1000.0, 10.0,
@@ -124,10 +125,12 @@ end
     s = BasicSMLD(em, IdealCamera(1:64, 1:64, 0.1), 60, 2, Dict{String, Any}())
     (_, ifft) = driftcorrect(s; quality = :fft, degree = 0)
     (_, isp) = driftcorrect(s; degree = 0)
-    (_, icont) = driftcorrect(s, ifft; max_iterations = 2)
     shift(i) = 1000 * (i.model.inter[2].dm[1] - i.model.inter[1].dm[1])
-    @test abs(shift(ifft)) < 1
+    # the cross-correlation resolved below its 50 nm bin (before 0.2.11, 0 nm)
+    @test shift(ifft) ≈ 20 atol = 0.5
     @test shift(isp) ≈ 20 atol = 0.5
+    ifft.model.inter[2].dm .= ifft.model.inter[1].dm   # a model at 0 nm, continued
+    (_, icont) = driftcorrect(s, ifft; max_iterations = 2)
     @test shift(icont) ≈ 20 atol = 0.5
 end
 
@@ -145,4 +148,10 @@ end
     (_, i3) = driftcorrect(s; quality = :iterative, maxn = 1)
     (_, i4) = driftcorrect(s, i3; maxn = 100, max_iterations = 2)
     @test i4.iterations == length(i4.history)
+    # a continuation's history is its own, from the model it was given on its data and maxn
+    # (appending to i3's maxn-1 history showed a pass that raised the entropy as a fall)
+    @test i4.history[1] ≈ DC._compute_entropy(DC.correctdrift(s, i3.model), 100) rtol = 1e-12
+    @test issorted(i4.history[1:end-1]; rev = true)   # registered: the last pass may stand
+    (_, i5) = driftcorrect(s, i3; maxn = 1, max_iterations = 0)
+    @test i5.iterations == 1 && length(i5.history) == 1
 end

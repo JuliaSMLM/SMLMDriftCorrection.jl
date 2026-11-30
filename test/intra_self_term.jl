@@ -159,6 +159,10 @@ end
     for d in 1:2
         @test 2 * info.model.intra[d].dm[1].coefficients[1] ≈ D atol = 0.002
     end
+    # The boundary step itself (Codex review round 7): the CC (0 nm) and the endpoint prediction
+    # (16 nm) agree within the 30 nm overlap radius, and the CC was kept; at 3 nm precision the
+    # endpoint prediction overlaps the first chunk far more closely, and is now kept.
+    @test 1000 * (info.model.inter[2].dm[1] - info.model.inter[1].dm[1]) ≈ 16 atol = 1
 end
 
 @testset "Intra fit keeps the measured-σ candidate when the coarse one merges different sites" begin

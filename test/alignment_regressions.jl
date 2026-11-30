@@ -1,4 +1,4 @@
-# Alignment bugs found in review round 6 (Codex), older than 0.2.11, fixed in it.
+# Alignment bugs found in review rounds 6 and 7 (Codex), older than 0.2.11, fixed in it.
 using Test, SMLMDriftCorrection, SMLMSim, Random
 
 const DC = SMLMDriftCorrection
