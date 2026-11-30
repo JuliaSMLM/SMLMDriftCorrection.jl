@@ -137,7 +137,7 @@ Two modes:
   from the reference (the one being optimized).
 - `boundary_prior=nothing`: merged-cloud path only (continuous `:iterative`).
   `(; λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
-  frames 1 and `n_frames` and the targets (either may be `nothing`), weighted λ/(2N) on the
+  the dataset's first and last frames and the targets (either may be `nothing`), weighted λ/(2N) on the
   mean cost (N = this dataset's localizations, λ = 1/σ²).
 """
 function findintra!(intra::AbstractIntraDrift,
@@ -169,8 +169,10 @@ function findintra!(intra::AbstractIntraDrift,
         σ_z = Float64[e.σ_z for e in emitters]
     end
 
+    # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
+    # chunk); the prior's end target applies at its last frame.
+    nframes = _frame_count(intra)
     # Initialize with small random values (unless warmstarted externally)
-    nframes = smld.n_frames
     if !skip_init
         initialize_random!(intra, 0.01, nframes)
     end
@@ -538,8 +540,10 @@ when needed, then refines with entropy optimization.
 - `precomputed_corrected`: pre-corrected SMLD (skips `correctdrift` call). Use when
   calling from threaded loops where `correctdrift` can be computed once outside the loop.
 - `regularization_target`: target shift to regularize towards (default: nothing)
-- `regularization_lambda`: regularization strength (default: 0.0)
-  Cost becomes: entropy + λ*||shift - target||²
+- `regularization_lambda`: regularization strength λ = 1/σ² (default: 0.0). Cost becomes
+  entropy + λ/(2N)·||shift - target||², N the dataset's localizations: a Gaussian prior of
+  variance σ² on the shift, weighted as a log-posterior against the per-localization mean
+  cost.
 - `cc_init`: when the current shift is exactly zero, seed the optimizer from a
   capped cross-correlation instead (default: true). Pass `false` when the caller has
   already chosen the seed, zero included (`_cc_primary_inter!`).
@@ -562,7 +566,7 @@ function findinter!(dm::AbstractIntraInter,
 
     setup = _inter_entropy_cost(dm, smld_uncorrected, smld_corrected, dataset_n, ref_datasets, maxn, inter)
     setup === nothing && return 0.0
-    (entropy_cost, state, _) = setup
+    (entropy_cost, state, N_n) = setup
 
     # Initial guess: use current inter value if non-zero (or if the caller chose it,
     # cc_init=false), otherwise try CC. This allows the second pass to refine from the
@@ -598,9 +602,13 @@ function findinter!(dm::AbstractIntraInter,
         end
     end
 
-    # Add regularization if specified: cost = entropy + λ*||θ - target||²
+    # Add regularization if specified: cost = entropy + λ/(2N_n)·||θ - target||², the
+    # Gaussian prior's gap²/(2σ²) against a data term that is the mean over the dataset's N_n
+    # localizations (as the intra boundary prior). With λ on the mean directly the prior
+    # outweighed the data term the self term keeps bounded.
     if regularization_target !== nothing && regularization_lambda > 0.0
-        myfun = θ -> entropy_cost(θ) + regularization_lambda * sum((θ .- regularization_target).^2)
+        w_reg = regularization_lambda / (2 * N_n)
+        myfun = θ -> entropy_cost(θ) + w_reg * sum((θ .- regularization_target).^2)
     else
         myfun = entropy_cost
     end

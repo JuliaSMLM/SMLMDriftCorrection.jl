@@ -171,6 +171,12 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     else
         driftmodel = LegendrePolynomial(smld_work; degree=degree)
     end
+    # Chunks of one acquisition can differ in length (the last takes the remainder): each
+    # chunk's polynomials span its own frames, so its end is its last frame, not the
+    # longest chunk's.
+    if chunk_info !== nothing && driftmodel.ndatasets == smld_work.n_datasets
+        _set_frame_counts!(driftmodel, _chunk_frame_counts(chunk_info))
+    end
 
     # Preserve warm-started intra coefficients by skipping random init in findintra!
     skip_init = warm_start !== nothing
@@ -290,6 +296,9 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     if model.intra[1].ndims != nDims(smld_work)
         throw(ArgumentError("Cannot continue: input and previous model have different spatial dimensions"))
     end
+    # Each chunk's polynomials span its own frames (a model from before 0.2.11 has the
+    # longest chunk's count on every chunk).
+    chunk_info !== nothing && _set_frame_counts!(model, _chunk_frame_counts(chunk_info))
 
     # Continue with iterative refinement
     iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
@@ -539,7 +548,7 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
         # (endpoint-chaining kept only as a per-boundary fallback), then entropy-refine
         # and normalize so drift at (DS1, frame1)=0. See _ccseed_inter_continuous!.
         _ccseed_inter_continuous!(model, smld; verbose=verbose)
-        reg_lambda = _estimate_continuous_lambda(model, smld.n_frames, verbose)
+        reg_lambda = _estimate_continuous_lambda(model, verbose)
         warmstart_values = [copy(model.inter[nn].dm) for nn in 1:smld.n_datasets]
         precomputed = correctdrift(smld, model)
         Threads.@threads for nn = 2:smld.n_datasets
@@ -557,12 +566,13 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
     return (iterations=1, converged=true, history=Float64[])
 end
 
-# Relative entropy-improvement threshold for declaring iterative convergence.
+# Relative entropy-improvement threshold for declaring iterative convergence, on the
+# drift-dependent part of the entropy (`_entropy_progress`).
 # The global merged-cloud entropy is nearly insensitive to a single dataset's inter
-# shift (one dataset is ~1/N of the cloud, so a tens-of-nm shift moves the cost
-# <1e-6). The inter parameters therefore sit in a near-flat cost basin: each
-# iteration re-nudges them > convergence_tol while the entropy is unchanged, so a
-# parameter-movement test never converges. Stop when the cost itself plateaus.
+# shift (one dataset is ~1/N of the cloud). The inter parameters therefore sit in a
+# near-flat cost basin: each iteration re-nudges them > convergence_tol while the entropy
+# is unchanged, so a parameter-movement test never converges. Stop when the cost itself
+# plateaus.
 const _ENTROPY_REL_TOL = 1.0e-4
 
 # Neighbor radius (μm) for the CC-primary overlap arbiter: per dataset, whichever of
@@ -650,9 +660,15 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
     n_dims = model.intra[1].ndims
     converged = false
     iteration = starting_iteration
+    # The drift-independent part of the monitored entropy (see the plateau test below)
+    entropy_constant = _entropy_constant(smld)
 
     for iter = 1:max_iterations
         iteration += 1
+
+        # The model before this pass, kept if the pass raises the entropy
+        intra_before = deepcopy(model.intra)
+        inter_before = deepcopy(model.inter)
 
         # Snapshot BOTH inter-shifts and intra drift vectors at [1, mid, end]
         # before the pass. Convergence check below uses the max of their deltas,
@@ -661,7 +677,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         inter_old = [copy(model.inter[n].dm) for n in 1:n_datasets]
         intra_old_vecs = [Matrix{Float64}(undef, n_dims, 3) for _ in 1:n_datasets]
         for n in 1:n_datasets
-            drift_vecs!(intra_old_vecs[n], model.intra[n], smld.n_frames)
+            drift_vecs!(intra_old_vecs[n], model.intra[n], _frame_count(model.intra[n]))
         end
 
         # Re-run intra with inter applied (shifted coordinates).
@@ -709,7 +725,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # chunk-boundary blow-ups.
         boundary_priors = nothing
         if dataset_mode == :continuous
-            λ_boundary = _estimate_continuous_lambda(model, smld.n_frames, verbose > 1 ? verbose : 0)
+            λ_boundary = _estimate_continuous_lambda(model, verbose > 1 ? verbose : 0)
             start_targets = Vector{Union{Nothing, Vector{Float64}}}(undef, n_datasets)
             end_targets   = Vector{Union{Nothing, Vector{Float64}}}(undef, n_datasets)
             # The drift across an empty chunk is unknown, so no continuity prior crosses one:
@@ -730,7 +746,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
                     # total_end_{n-1} = inter[n-1] + intra[n-1](N);  target for
                     # intra[n](1) is total_end_{n-1} - inter[n].
                     start_targets[n] = [model.inter[n-1].dm[d] +
-                                        evaluate_at_frame(model.intra[n-1].dm[d], smld.n_frames) -
+                                        evaluate_at_frame(model.intra[n-1].dm[d], _frame_count(model.intra[n-1])) -
                                         model.inter[n].dm[d]
                                         for d in 1:n_dims]
                 end
@@ -785,7 +801,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
                 gap2 = 0.0
                 for d in 1:n_dims
                     end_n = model.inter[n].dm[d] +
-                            evaluate_at_frame(model.intra[n].dm[d], smld.n_frames)
+                            evaluate_at_frame(model.intra[n].dm[d], _frame_count(model.intra[n]))
                     start_np1 = model.inter[n+1].dm[d] +
                                 evaluate_at_frame(model.intra[n+1].dm[d], 1)
                     gap2 += (start_np1 - end_n)^2
@@ -813,7 +829,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
             # Endpoint-chained inter; do NOT re-chain from polynomial endpoints per
             # iteration (b463bd1) — refine continuously from the previous iteration;
             # continuity is enforced softly by the intra boundary prior in findintra!.
-            reg_lambda = _estimate_continuous_lambda(model, smld.n_frames, verbose > 1 ? verbose : 0)
+            reg_lambda = _estimate_continuous_lambda(model, verbose > 1 ? verbose : 0)
             warmstart_values = [copy(model.inter[nn].dm) for nn in 1:n_datasets]
             precomputed = correctdrift(smld, model)
             Threads.@threads for nn = 2:n_datasets
@@ -846,10 +862,31 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # on a relative-improvement plateau (both modes). The intra Legendre has no
         # P_0 term, so a flat-entropy param move is degenerate wobble, not a real
         # refinement being cut short.
+        #
+        # The improvement is relative to the drift-dependent part of the entropy, the mean
+        # neighbor term (between 0 and log(k + 1) per localization). The whole entropy adds
+        # the drift-independent entropy_HD, a sum over the localizations that dominates it,
+        # so relative to the whole every pass looked like a plateau and the loop stopped
+        # after its second pass (before 0.2.11).
+        #
+        # A pass that raises the entropy is undone: the model before it is kept and the loop
+        # stops, since the next pass would start from that same model. history then ends
+        # with the kept model's entropy.
         if length(history) >= 2
-            prev_entropy = history[end-1]
-            rel_impr = (prev_entropy - current_entropy) / max(abs(prev_entropy), eps())
-            if rel_impr < _ENTROPY_REL_TOL
+            rel_impr = _entropy_progress(history[end-1], current_entropy, entropy_constant)
+            if rel_impr < 0
+                for n in 1:n_datasets
+                    model.intra[n] = intra_before[n]
+                    model.inter[n] = inter_before[n]
+                end
+                pop!(history)
+                converged = true
+                if verbose > 0
+                    @info("SMLMDriftCorrection: iteration $iteration raised the entropy " *
+                          "(relative change $(round(-rel_impr, sigdigits=2))); kept the model before it")
+                end
+                break
+            elseif rel_impr < _ENTROPY_REL_TOL
                 converged = true
                 if verbose > 0
                     @info("SMLMDriftCorrection: entropy plateau after $iteration iterations " *
@@ -868,7 +905,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         intra_delta = 0.0
         scratch = Matrix{Float64}(undef, n_dims, 3)
         for n in 1:n_datasets
-            drift_vecs!(scratch, model.intra[n], smld.n_frames)
+            drift_vecs!(scratch, model.intra[n], _frame_count(model.intra[n]))
             d = max_drift_vec_delta(scratch, intra_old_vecs[n])
             if d > intra_delta
                 intra_delta = d
@@ -1267,7 +1304,7 @@ function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbos
         end
 
         # endpoint-chained candidate (always available, even where CC can't lock on)
-        ep = endpoint_drift(model.intra[nn-1], smld.n_frames) .- startpoint_drift(model.intra[nn])
+        ep = endpoint_drift(model.intra[nn-1]) .- startpoint_drift(model.intra[nn])
         inter_ep = Float64[model.inter[nn-1].dm[k] + Float64(ep[k]) for k in 1:n_dims]
 
         if isempty(ref.emitters) || isempty(cur.emitters)
@@ -1319,7 +1356,7 @@ from both sides, so σ_endpoint ≈ mean(|gap|) / sqrt(2).
 
 Returns regularization lambda = 1 / σ² for use with findinter!.
 """
-function _estimate_continuous_lambda(model::LegendrePolynomial, n_frames::Int, verbose::Int)
+function _estimate_continuous_lambda(model::LegendrePolynomial, verbose::Int)
     ndims = model.intra[1].ndims
     n_datasets = model.ndatasets
 
@@ -1330,7 +1367,7 @@ function _estimate_continuous_lambda(model::LegendrePolynomial, n_frames::Int, v
     # Collect boundary gap magnitudes across all dimensions and boundaries
     gaps = Float64[]
     for nn = 2:n_datasets
-        ep = endpoint_drift(model.intra[nn-1], n_frames)
+        ep = endpoint_drift(model.intra[nn-1])
         sp = startpoint_drift(model.intra[nn])
         for dim in 1:ndims
             push!(gaps, abs(ep[dim] - sp[dim]))
@@ -1403,5 +1440,30 @@ function _compute_entropy(smld::SMLD, maxn::Int)
         return ub_entropy(x, y, z, σ_x, σ_y, σ_z; maxn=maxn)
     else
         return ub_entropy(x, y, σ_x, σ_y; maxn=maxn)
+    end
+end
+
+"""
+    _entropy_progress(prev, current, constant) -> Float64
+
+Relative improvement from entropy `prev` to `current` (values of `_compute_entropy`) of
+their drift-dependent part, the mean neighbor term: `(prev - current) / (prev - constant)`,
+`constant` the drift-independent `_entropy_constant`. Negative when the entropy rose.
+"""
+function _entropy_progress(prev::Real, current::Real, constant::Real)
+    return (prev - current) / max(abs(prev - constant), eps())
+end
+
+"""
+The drift-independent part of `_compute_entropy`: `entropy_HD` of the localization
+uncertainties, summed over the localizations (correction does not change them).
+"""
+function _entropy_constant(smld::SMLD)
+    σ_x = Float64[e.σ_x for e in smld.emitters]
+    σ_y = Float64[e.σ_y for e in smld.emitters]
+    if nDims(smld) == 3
+        return entropy_HD(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters])
+    else
+        return entropy_HD(σ_x, σ_y)
     end
 end

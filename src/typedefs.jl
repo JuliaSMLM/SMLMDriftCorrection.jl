@@ -139,7 +139,7 @@ Supports warm start via `info.model`.
 - `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative)
 - `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
 - `entropy::Float64`: Final entropy value after correction. A sum over localizations, so it scales with their number; divide by `length(smld.emitters)` for a size-independent number
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`); a pass that raised the entropy is undone and not listed
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
 - `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
@@ -156,7 +156,7 @@ Supports warm start via `info.model`.
 info.converged    # check convergence
 info.entropy      # final value
 info.elapsed_s    # timing
-info.history      # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
+info.history      # entropy after the singlepass start and each kept iteration (:iterative only; empty otherwise)
 info.roi_indices  # ROI used for estimation (nothing if auto_roi=false)
 info.residual_correlation.intra_summary.mean_abs_corr_y  # overall residual
 info.residual_correlation.intra_per_dataset[5].corr_y    # dataset 5 residual

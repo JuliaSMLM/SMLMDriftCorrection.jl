@@ -155,6 +155,20 @@ function chunk_smld(smld::SMLD; chunk_frames::Int=0, n_chunks::Int=0)
 end
 
 """
+    _chunk_frame_counts(chunk_info) -> Vector{Int}
+
+Frames in each dataset of the SMLD `chunk_smld` returned with `chunk_info`: each chunk of
+an original dataset has `frames_per_chunk` frames, and its last chunk also takes the
+remainder (`last_chunk_frames`).
+"""
+function _chunk_frame_counts(chunk_info)
+    nc = chunk_info.n_chunks
+    nc == 1 && return fill(chunk_info.original_n_frames, chunk_info.original_n_datasets)
+    return [mod1(n, nc) == nc ? chunk_info.last_chunk_frames : chunk_info.frames_per_chunk
+            for n in 1:(chunk_info.original_n_datasets * nc)]
+end
+
+"""
     drift_trajectory(model; dataset=nothing, frames=nothing, cumulative=false)
 
 Extract drift trajectory from a drift model for plotting.
@@ -162,16 +176,18 @@ Extract drift trajectory from a drift model for plotting.
 # Arguments
 - `model`: Polynomial or LegendrePolynomial drift model
 - `dataset`: specific dataset to extract (default: all datasets)
-- `frames`: frame range to evaluate (default: 1:n_frames for each dataset)
+- `frames`: frame range to evaluate within each dataset (default: all of each dataset's
+  frames; the chunks of a chunked continuous run can differ in length)
 - `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints,
   leaving out the inter shifts. Useful for registered acquisitions where you want to
   visualize what drift would look like without stage registration. In continuous mode
   it leaves out the shift measured at each chunk boundary; use the default there.
   Default: false.
 
-At frames without localizations the trajectory is the fitted polynomial extrapolated. The
-global `frames` assume chunks of equal length; with `n_chunks` the chunks can differ by a
-frame, and the axis is then offset from the frames the correction used.
+At frames without localizations the trajectory is the fitted polynomial extrapolated.
+With several datasets, `frames` are global: a dataset's frame `f` is `f` plus the frames
+of all datasets before it, so a chunked acquisition is drawn on its original frame axis.
+With `dataset` given, `frames` are that dataset's own frames.
 
 With `cumulative=false` each point is the *total* drift of its dataset at that frame,
 `inter[ds] + intra[ds](frame)`: the inter-dataset shift is included, so the extrema of
@@ -180,7 +196,7 @@ alone, subtract `model.inter[ds].dm` (or evaluate `model.intra[ds]`).
 
 # Returns
 NamedTuple with fields ready for plotting:
-- `frames`: frame numbers (global if multiple datasets)
+- `frames`: frame numbers (global unless `dataset` is given)
 - `x`: x-drift values (μm)
 - `y`: y-drift values (μm)
 - `z`: z-drift values (μm) - only present for 3D models
@@ -201,18 +217,24 @@ function drift_trajectory(model::AbstractIntraInter;
                           frames::Union{AbstractRange,Nothing}=nothing,
                           cumulative::Bool=false)
     ndims = model.intra[1].ndims
-    n_frames = model.n_frames
+
+    # Each dataset's own frame count (the chunks of a chunked continuous run can differ in
+    # length) and the global frame before its first: the frames of all earlier datasets.
+    counts = [_frame_count(model.intra[ds]) for ds in 1:model.ndatasets]
+    first_frame = cumsum([0; counts[1:end-1]])
 
     if dataset !== nothing
-        # Single dataset requested
+        # Single dataset requested: its own frames
         datasets_to_process = [dataset]
+        first_frame = zeros(Int, model.ndatasets)
     else
         # All datasets
         datasets_to_process = 1:model.ndatasets
     end
+    ds_frames(ds) = frames !== nothing ? frames : 1:counts[ds]
 
     # Preallocate output arrays
-    total_points = length(datasets_to_process) * n_frames
+    total_points = sum(ds -> length(ds_frames(ds)), datasets_to_process)
     all_frames = Vector{Int}(undef, total_points)
     all_x = Vector{Float64}(undef, total_points)
     all_y = Vector{Float64}(undef, total_points)
@@ -220,14 +242,11 @@ function drift_trajectory(model::AbstractIntraInter;
     all_datasets = Vector{Int}(undef, total_points)
 
     idx = 1
-    global_frame = 0
 
     # Cumulative offset - chains endpoint of ds N to start of ds N+1
     cumulative_offset = zeros(ndims)
 
     for ds in datasets_to_process
-        # Frame range for this dataset
-        ds_frames = frames !== nothing ? frames : 1:n_frames
 
         # For cumulative mode, compute offset to chain from previous dataset
         if cumulative && ds > first(datasets_to_process)
@@ -240,13 +259,11 @@ function drift_trajectory(model::AbstractIntraInter;
             end
         end
 
-        for f in ds_frames
-            global_frame += 1
-
+        for f in ds_frames(ds)
             # Evaluate intra-dataset drift at this frame
             drift = evaluate_drift(model.intra[ds], f)
 
-            all_frames[idx] = global_frame
+            all_frames[idx] = first_frame[ds] + f
 
             if cumulative
                 # Cumulative mode: offset + intra drift only (no inter)
@@ -270,31 +287,17 @@ function drift_trajectory(model::AbstractIntraInter;
 
         # Update cumulative offset with endpoint of this dataset
         if cumulative
-            end_drift = evaluate_drift(model.intra[ds], n_frames)
+            end_drift = evaluate_drift(model.intra[ds], counts[ds])
             for dim in 1:ndims
                 cumulative_offset[dim] += end_drift[dim]
             end
         end
     end
 
-    # Trim to actual size (in case frames range was shorter)
-    actual_length = idx - 1
-
     if ndims == 3
-        return (
-            frames = all_frames[1:actual_length],
-            x = all_x[1:actual_length],
-            y = all_y[1:actual_length],
-            z = all_z[1:actual_length],
-            dataset = all_datasets[1:actual_length]
-        )
+        return (frames = all_frames, x = all_x, y = all_y, z = all_z, dataset = all_datasets)
     else
-        return (
-            frames = all_frames[1:actual_length],
-            x = all_x[1:actual_length],
-            y = all_y[1:actual_length],
-            dataset = all_datasets[1:actual_length]
-        )
+        return (frames = all_frames, x = all_x, y = all_y, dataset = all_datasets)
     end
 end
 

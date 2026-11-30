@@ -644,9 +644,9 @@ function costfun_entropy_inter_2D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
-    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
-    log_k = log(T(k))
+    # Each term includes the localization's own term (as in the intra loops): k neighbors and
+    # the localization itself.
+    log_k = log(T(k + 1))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
 
@@ -667,7 +667,7 @@ function costfun_entropy_inter_2D_merged(θ,
             kldiv_buf[j] = -divKL_2D(xi, yi, sxi, syi, xj, yj, sxj, syj)
         end
 
-        out += _logsumexp(kldiv_buf, k) - log_k
+        out += _logsumexp_self(kldiv_buf, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n) - out / N_n
@@ -747,9 +747,9 @@ function costfun_entropy_inter_3D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
-    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
-    log_k = log(T(k))
+    # Each term includes the localization's own term (as in the intra loops): k neighbors and
+    # the localization itself.
+    log_k = log(T(k + 1))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
 
@@ -770,7 +770,7 @@ function costfun_entropy_inter_3D_merged(θ,
             kldiv_buf[j] = -divKL_3D(xi, yi, zi, sxi, syi, szi, xj, yj, zj, sxj, syj, szj)
         end
 
-        out += _logsumexp(kldiv_buf, k) - log_k
+        out += _logsumexp_self(kldiv_buf, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n, σ_z_n) - out / N_n

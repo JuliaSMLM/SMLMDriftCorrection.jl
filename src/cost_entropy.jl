@@ -8,20 +8,6 @@ https://doi.org/10.1364/OE.426620
 Optimized for minimal allocations - uses scalar operations in inner loops.
 """
 
-# Zero-allocation logsumexp for pre-allocated buffers
-@inline function _logsumexp(x::AbstractVector{T}, n::Int) where T
-    m = x[1]
-    @inbounds for i in 2:n
-        xi = x[i]
-        m = ifelse(xi > m, xi, m)
-    end
-    s = zero(T)
-    @inbounds for i in 1:n
-        s += exp(x[i] - m)
-    end
-    return m + log(s)
-end
-
 """
     _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
 
@@ -283,7 +269,7 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
     divfunc = select_divfunc_2D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
-    log_maxn = log(T(maxn))
+    log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
     out = T(0)
 
@@ -300,7 +286,7 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
             kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
         end
 
-        out += _logsumexp(kldiv, maxn) - log_maxn
+        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
     return entropy_HD(σ_x, σ_y) - out / N
@@ -318,7 +304,7 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
     divfunc = select_divfunc_3D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
-    log_maxn = log(T(maxn))
+    log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
     out = T(0)
 
@@ -336,7 +322,7 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
         end
 
-        out += _logsumexp(kldiv, maxn) - log_maxn
+        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
     return entropy_HD(σ_x, σ_y, σ_z) - out / N
