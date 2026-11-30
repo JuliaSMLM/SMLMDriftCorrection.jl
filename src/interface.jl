@@ -1607,30 +1607,47 @@ _beats_chance(occ, chance) = occ - chance > _TIE_Z * sqrt(chance + 1)
 Occupancy (`_occupancy` with weights `w`) that `cur` reaches by chance at the best capped
 cross-correlation shift against `ref`. The cross-correlation picks the best of many shifts,
 so its overlap exceeds that at a fixed shift even where nothing is shared. The shift and
-overlap are taken against `ref` mirrored in x, mirrored in y, and point-reflected, each about
-the camera field's center, which keeps its density and destroys its structure; the median
-of the three is returned. One reflection alone fails for a sample symmetric under it (40
-sites and their point reflections: the control matched every site, and a fully supported
-shift was rejected). A sample symmetric under two of them is symmetric under all three, so
-the median errs only on one symmetric under all (a lattice: a periodic structure, a known
-limit).
+overlap are taken against copies of `ref` whose structure is destroyed and whose density and
+multiplicity are kept: the localizations of each `_OCC_SEP` cell (a site) move together by a
+step of 0.3 to 1 μm in a direction of their own (in x and y), drawn by a fixed hash of the
+cell, so the result is reproducible. The median over three such copies is returned. A
+reflection of `ref` as the control (0.2.11 development) matched a sample symmetric under it
+(40 sites and their point reflections: a fully supported 400 nm shift was refused) and any
+lattice (a grid of sites 60 nm apart between chunks stayed at 0).
 """
 function _chance_occupancy(cur::SMLD, ref::SMLD, w::Vector{Float64}, n_dims::Int)
-    cx = (first(ref.camera.pixel_edges_x) + last(ref.camera.pixel_edges_x)) / 2
-    cy = (first(ref.camera.pixel_edges_y) + last(ref.camera.pixel_edges_y)) / 2
-    occ = map(((true, false), (false, true), (true, true))) do (mx, my)
-        refl = deepcopy(ref)
-        for e in refl.emitters
-            mx && (e.x = 2cx - e.x)
-            my && (e.y = 2cy - e.y)
+    cell(e) = (floor(Int, e.x / _OCC_SEP), floor(Int, e.y / _OCC_SEP),
+               n_dims == 3 ? floor(Int, e.z / _OCC_SEP) : 0)
+    occ = map(1:3) do k
+        scr = deepcopy(ref)
+        for e in scr.emitters
+            h = _splitmix(UInt64(k))
+            for c in cell(e)
+                h = _splitmix(h ⊻ reinterpret(UInt64, Int64(c)))
+            end
+            r = 0.3 + 0.7 * _unit(h)
+            θ = 2π * _unit(_splitmix(h))
+            e.x += r * cos(θ)
+            e.y += r * sin(θ)
         end
-        cc0 = findshift(refl, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
-        in0 = _overlap_inliers(cur, Float64[Float64(cc0[k]) for k in 1:n_dims],
-                               _coord_tree(refl, n_dims), _CC_VERIFY_RADIUS, n_dims)
+        cc0 = findshift(scr, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
+        in0 = _overlap_inliers(cur, Float64[Float64(cc0[d]) for d in 1:n_dims],
+                               _coord_tree(scr, n_dims), _CC_VERIFY_RADIUS, n_dims)
         _occupancy(w, in0)
     end
     return sort(collect(occ))[2]
 end
+
+"SplitMix64 step: a fixed integer hash (deterministic across Julia versions)."
+function _splitmix(x::UInt64)
+    x += 0x9e3779b97f4a7c15
+    x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
+    return x ⊻ (x >> 31)
+end
+
+"A hash mapped to [0, 1)."
+_unit(h::UInt64) = (h >> 11) * 2.0^-53
 
 """
 Chunk `d` of `smld` with its intra polynomial removed and no inter shift applied (a copy:

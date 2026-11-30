@@ -26,6 +26,13 @@ end
                  [em(x + 0.4 + 0.003randn(rng), y + 0.1 + 0.003randn(rng), r, 2) for (x, y) in S for r in 1:2]], 2, 2)
     (_, info) = driftcorrect(s; dataset_mode = :continuous, degree = 0)
     @test rel(info, 2) ≈ [400, 100] atol = 5
+    # a lattice matches any reflection of itself: 72 sites on a 0.9 μm grid, the second chunk
+    # 60 nm right, stayed at 0 against a reflected control
+    L = [(1.0 + 0.9i, 1.0 + 0.9j) for i in 0:8 for j in 0:7]
+    g = smld_of([[em(x + 0.003randn(rng), y + 0.003randn(rng), r, 1) for (x, y) in L for r in 1:2];
+                 [em(x + 0.06 + 0.003randn(rng), y + 0.003randn(rng), r, 2) for (x, y) in L for r in 1:2]], 2, 2)
+    (_, ig) = driftcorrect(g; dataset_mode = :continuous, degree = 0)
+    @test rel(ig, 2) ≈ [60, 0] atol = 3
 end
 
 @testset "Continuous: placed coordinates outside the field are cross-correlated" begin
