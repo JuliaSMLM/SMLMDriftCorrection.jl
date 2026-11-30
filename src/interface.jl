@@ -22,9 +22,10 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `maxn=100`: Maximum number of neighbors for entropy calculation
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
-- `warm_start=nothing`: Previous model for warm starting optimization. It must have as many
-  datasets (after chunking) and spatial dimensions as the input (else `ArgumentError`); it
-  takes the input's frame counts, so its coefficients only seed the fit
+- `warm_start=nothing`: Previous model for warm starting optimization. It takes the input's
+  frame counts, so its coefficients only seed the fit; datasets the input has beyond the
+  model's start at zero. A model of other spatial dimensions throws an `ArgumentError`. With
+  `quality=:fft`, which fits no intra drift, its intra polynomials are applied as they are
 - `verbose=0`: Verbosity level (0=quiet, 1=info, 2=debug)
 - `auto_roi=false`: Set to `true` for faster (but slightly less accurate) estimation using a dense ROI subset
 - `σ_loc=0.010`: Typical localization precision (μm) for ROI sizing
@@ -163,15 +164,15 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
             # must hold localizations of each dataset wherever in time it has any; elsewhere the
             # polynomial is extrapolated (a chunk seen by the region in 200 of its 2000 frames
             # put its other localizations 4.4 μm off). Otherwise fit all localizations.
-            uncovered = _roi_frame_gaps(smld_work, smld_roi, frame_counts)
+            uncovered = _roi_frame_gaps(smld_work, smld_roi, frame_counts; min_frames = degree + 1)
             if isempty(uncovered)
                 roi_indices = roi
                 smld_estimation = smld_roi
                 if verbose > 0
                     @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
                 end
-            elseif verbose > 0
-                @info("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
+            else
+                @warn("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
                       "$(uncovered) without localizations; fitting all $n_locs_total localizations")
             end
         elseif verbose > 1
@@ -182,12 +183,9 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     # Create drift model (or use warm start)
     # Model is always created from full smld_work to preserve dataset structure
     if warm_start !== nothing
-        warm_start.ndatasets == smld_work.n_datasets ||
-            throw(ArgumentError("warm_start has $(warm_start.ndatasets) datasets, the input " *
-                                "$(smld_work.n_datasets) (after chunking)"))
         warm_start.intra[1].ndims == nDims(smld_work) ||
             throw(ArgumentError("warm_start is $(warm_start.intra[1].ndims)D, the input $(nDims(smld_work))D"))
-        driftmodel = deepcopy(warm_start)
+        driftmodel = _warm_model(warm_start, smld_work)
         if verbose > 0
             @info("SMLMDriftCorrection: using warm start from previous model")
         end
@@ -201,7 +199,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     _set_frame_counts!(driftmodel, frame_counts)
     driftmodel.n_frames = smld_work.n_frames
 
-    # Preserve warm-started intra coefficients by skipping random init in findintra!
+    # Preserve warm-started intra coefficients: findintra! otherwise starts them at zero
     skip_init = warm_start !== nothing
 
     # Dispatch to appropriate quality tier (using ROI-subsampled data for estimation)
@@ -319,9 +317,12 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     if model.intra[1].ndims != nDims(smld_work)
         throw(ArgumentError("Cannot continue: input and previous model have different spatial dimensions"))
     end
-    # The model keeps its own frame counts: its coefficients are defined on them, and changing a
-    # count would change the correction before any fit (a model from before 0.2.11 has the
-    # longest chunk's count on every chunk, and continues with it).
+    # Each dataset's polynomials span its own frames. A model from before 0.2.11 has the longest
+    # chunk's count on every chunk; its polynomials are re-expressed over each chunk's own frames
+    # without changing the drift at any frame (reinterpreting the coefficients instead moved its
+    # correction before any fit).
+    _rebase_frame_counts!(model, chunk_info === nothing ? fill(smld_work.n_frames, smld_work.n_datasets) :
+                                                          _chunk_frame_counts(chunk_info))
 
     # Continue with iterative refinement
     iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
@@ -355,7 +356,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
         converged = iter_result.converged,
         entropy = final_entropy,
         history = iter_result.history,
-        roi_indices = info.roi_indices,  # Preserve ROI from original call
+        roi_indices = nothing,  # continuation fits all localizations of the input it is given
         residual_correlation = residual_corr,
         dataset_mode,
         chunk_frames,
@@ -386,11 +387,15 @@ the shift the dataset ends with, one warning per dataset per call names it as a 
 collection failure (the stage moved between acquisitions; `_warn_dropped_cc!`).
 `dataset_mode` is not read by this tier, so the same warning rule applies with `:continuous`.
 """
-function _driftcorrect_fft!(model::LegendrePolynomial, smld::SMLD,
+function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
                             dataset_mode::Symbol, verbose::Int)
     if verbose > 0
         @info("SMLMDriftCorrection: FFT mode - two-pass cross-correlation alignment")
     end
+    # The output applies the model's intra polynomials (a warm start's; zero otherwise), so the
+    # shifts are measured on positions they have corrected. Before 0.2.11 they were measured on
+    # raw positions and a warm start's drift was corrected twice.
+    smld = _apply_intra_only(smld_in, model)
 
     n_dims = nDims(smld)
     n_datasets = smld.n_datasets
@@ -541,7 +546,7 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
     if model.intra[1].dm[1].degree > 0
         if verbose > 0
             @info("SMLMDriftCorrection: starting intra-dataset correction" *
-                  (skip_init ? " (warm-started, skipping random init)" : ""))
+                  (skip_init ? " (warm-started)" : ""))
         end
         Threads.@threads for nn = 1:smld.n_datasets
             findintra!(model.intra[nn], smld, nn, maxn; skip_init=skip_init)
@@ -587,6 +592,7 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
                 regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda,
                 cc_init = false)
         end
+        _keep_seed_if_refine_loses_overlap!(model, smld, warmstart_values)
         _normalize_continuous!(model)
     end
 
@@ -680,13 +686,13 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
     converged = false
     iteration = starting_iteration
     # The drift-independent part of the monitored entropy (see the plateau test below)
-    entropy_constant = _entropy_constant(smld)
+    entropy_constant = _entropy_constant(smld, maxn)
     # Each pass is compared with the entropy of the model it started from, on this call's data
     # and maxn: an incoming history can be empty (a :singlepass result continued) or computed on
-    # other data or another maxn (a continuation). It joins the history when it is not its last
-    # entry already.
+    # other data or another maxn (a continuation). It starts an empty history; a history's
+    # entries are each computed with the data and maxn of the call that made them.
     prev_entropy = _compute_entropy(correctdrift(smld, model), maxn)
-    (isempty(history) || history[end] != prev_entropy) && push!(history, prev_entropy)
+    isempty(history) && push!(history, prev_entropy)
 
     for iter = 1:max_iterations
         iteration += 1
@@ -707,7 +713,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
 
         # Re-run intra with inter applied (shifted coordinates).
         # skip_init=true: model already has coefficients from previous iteration/singlepass;
-        # re-randomizing would discard the progress we're trying to refine.
+        # starting again at zero would discard the progress being refined.
         #
         # Merged-cloud intra: in iteration 2+ the inter model is populated, so every
         # dataset has a fully-corrected snapshot available. Pass the other datasets'
@@ -863,6 +869,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
                     regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda,
                     cc_init = false)
             end
+            _keep_seed_if_refine_loses_overlap!(model, smld, warmstart_values)
             _normalize_continuous!(model)
         end
 
@@ -895,13 +902,35 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # it, and relative to the whole every pass looked like a plateau: the loop stopped
         # after its second pass.
         #
-        # A pass that raises the entropy is undone: the model before it is kept and the loop
-        # stops, since the next pass would start from that same model. history then ends
-        # with the kept model's entropy.
+        # A pass that raises the entropy ends the loop. In continuous mode it is undone: the
+        # model before it is kept, since the next pass would start from that same model. In
+        # registered mode its inter shifts stand (the arbiter chose them) and its intra models
+        # are kept only if they lower the entropy at those shifts. history ends with the
+        # entropy of the model returned.
         begin
             rel_impr = _entropy_progress(prev_entropy, current_entropy, entropy_constant)
             prev_entropy = current_entropy
-            if rel_impr < 0
+            if rel_impr < 0 && dataset_mode == :registered
+                # Registered: the inter shifts are the overlap arbiter's choice, made because the
+                # merged-cloud entropy is ~1/N blind to one dataset's offset (a bright spot made
+                # it prefer a shift 20 nm off), so they stand. The intra pass is kept only if it
+                # lowers the entropy at those shifts.
+                intra_after = model.intra
+                model.intra = intra_before
+                entropy_intra_before = _compute_entropy(correctdrift(smld, model), maxn)
+                if current_entropy <= entropy_intra_before
+                    model.intra = intra_after
+                else
+                    history[end] = entropy_intra_before
+                end
+                converged = true
+                if verbose > 0
+                    @info("SMLMDriftCorrection: iteration $iteration raised the entropy " *
+                          "(relative change $(round(-rel_impr, sigdigits=2))); kept its inter shifts and the " *
+                          "intra model with the lower entropy, and stopped")
+                end
+                break
+            elseif rel_impr < 0
                 for n in 1:n_datasets
                     model.intra[n] = intra_before[n]
                     model.inter[n] = inter_before[n]
@@ -965,28 +994,80 @@ end
 # ============================================================================
 
 """
-    _roi_frame_gaps(full, roi, frame_counts; nbins = 20) -> Vector{Int}
+    _roi_frame_gaps(full, roi, frame_counts; nbins = 20, min_frames = 1) -> Vector{Int}
 
-Datasets whose time the `auto_roi` region does not cover: dataset `d`'s frames
-`1:frame_counts[d]` are split into `min(nbins, frame_counts[d])` equal parts, and `d` is
-listed when a part holds localizations of `d` in `full` but none in `roi`. The fit applies a
-dataset's polynomial to all its localizations, so where the region has none of them the
-correction is the polynomial extrapolated (a dataset with no localization in the region keeps
-its starting model).
+Datasets whose time the `auto_roi` region does not cover. Dataset `d` (frames
+`1:frame_counts[d]`) is listed when, of its localizations in `full` and in `roi`:
+- a part of its frames, split into `min(nbins, frame_counts[d])` equal parts, holds some in
+  `full` but none in `roi`;
+- the first or last frame it is observed in differs between `roi` and `full` by more than
+  1% of its frames (at least one frame);
+- `roi` observes it in fewer distinct frames than `min(min_frames, those in full)` (pass the
+  fit's degree + 1: fewer cannot constrain the polynomial).
+The fit applies a dataset's polynomial to all its localizations, so where the region has none
+of them the correction is the polynomial extrapolated (a dataset with no localization in the
+region keeps its starting model).
 """
-function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int}; nbins::Int = 20)
+function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int};
+                         nbins::Int = 20, min_frames::Int = 1)
     n = length(frame_counts)
     nb = [clamp(min(nbins, frame_counts[d]), 1, nbins) for d in 1:n]
     part(d, f) = clamp(cld(f * nb[d], max(frame_counts[d], 1)), 1, nb[d])
     in_full = [falses(nb[d]) for d in 1:n]
     in_roi = [falses(nb[d]) for d in 1:n]
+    frames_full = [Set{Int}() for _ in 1:n]
+    frames_roi = [Set{Int}() for _ in 1:n]
     for e in full.emitters
-        1 <= e.dataset <= n && (in_full[e.dataset][part(e.dataset, e.frame)] = true)
+        1 <= e.dataset <= n || continue
+        in_full[e.dataset][part(e.dataset, e.frame)] = true
+        push!(frames_full[e.dataset], e.frame)
     end
     for e in roi.emitters
-        1 <= e.dataset <= n && (in_roi[e.dataset][part(e.dataset, e.frame)] = true)
+        1 <= e.dataset <= n || continue
+        in_roi[e.dataset][part(e.dataset, e.frame)] = true
+        push!(frames_roi[e.dataset], e.frame)
     end
-    return [d for d in 1:n if any(in_full[d] .& .!in_roi[d])]
+    function gap(d)
+        isempty(frames_full[d]) && return false
+        isempty(frames_roi[d]) && return true
+        any(in_full[d] .& .!in_roi[d]) && return true
+        tol = max(1, cld(frame_counts[d], 100))
+        (minimum(frames_roi[d]) - minimum(frames_full[d]) > tol ||
+         maximum(frames_full[d]) - maximum(frames_roi[d]) > tol) && return true
+        return length(frames_roi[d]) < min(min_frames, length(frames_full[d]))
+    end
+    return [d for d in 1:n if gap(d)]
+end
+
+"""
+A copy of `warm_start` to seed a fit of `smld`. A model for another number of datasets seeds
+the datasets both have; the others start at zero, with the warm start's degree.
+"""
+function _warm_model(warm_start::LegendrePolynomial, smld::SMLD)
+    warm_start.ndatasets == smld.n_datasets && return deepcopy(warm_start)
+    model = LegendrePolynomial(smld; degree = warm_start.intra[1].dm[1].degree)
+    for d in 1:min(warm_start.ndatasets, smld.n_datasets)
+        model.intra[d] = deepcopy(warm_start.intra[d])
+        model.inter[d] = deepcopy(warm_start.inter[d])
+    end
+    return model
+end
+
+"""
+Copy of `smld` with each localization corrected by its dataset's intra polynomial only (`smld`
+itself when every polynomial is zero).
+"""
+function _apply_intra_only(smld::SMLD, model::LegendrePolynomial)
+    all(p -> all(iszero, p.coefficients), (p for intra in model.intra for p in intra.dm)) && return smld
+    out = deepcopy(smld)
+    n_dims = nDims(smld)
+    for e in out.emitters
+        dm = model.intra[e.dataset].dm
+        e.x = correctdrift(e.x, e.frame, dm[1])
+        e.y = correctdrift(e.y, e.frame, dm[2])
+        n_dims == 3 && (e.z = correctdrift(e.z, e.frame, dm[3]))
+    end
+    return out
 end
 
 """
@@ -1292,18 +1373,22 @@ shift across each boundary can be *measured* by cross-correlating the intra-
 corrected chunk against the already-placed last chunk with localizations, rather than
 *extrapolated* from the polynomial endpoints. Per boundary (n-1)→n, both
 candidates are formed: the CC-measured shift, and the endpoint-chained shift
-`inter[n-1] + endpoint(n-1) - startpoint(n)`. Keep the CC unless its overlap
-with the corrected last chunk with localizations is more than 0.05 of chunk n's
-localizations below the endpoint candidate's overlap (`_overlap_score` within
-`_CC_VERIFY_RADIUS`).
+`inter[n-1] + endpoint(n-1) - startpoint(n)`. The CC is kept where it lies within
+`_CC_VERIFY_RADIUS` of the endpoint candidate, or where its occupancy against the corrected
+last chunk leads the endpoint candidate's (`_overlap_leads`, weighted, `_TIE_Z`) and beats
+chance (`_beats_chance` against `_chance_occupancy`); otherwise the endpoint candidate is used.
 
-As in every tier, a CC with a component over 5 μm is dropped. Continuous mode then falls
-back to endpoint chaining at that boundary without a warning.
+A placement is measured where its occupancy beats chance. Where the endpoint candidate was
+used unmeasured, the chunk is cross-correlated against every chunk placed so far, and that
+shift is taken under the same two tests. A chunk whose placement is still unmeasured keeps the
+endpoint candidate, and one warning names every such chunk.
+
+As in every tier, a CC whose step at the boundary (its shift less the previous chunk's
+placement) has a component over 5 μm is dropped, and the endpoint candidate is used.
 
 Measuring avoids two endpoint-chaining failure modes: slow directional residual
 accumulation, and a single bad boundary propagated down the cumulative chain when
-a degree-d polynomial extrapolates poorly at t=±1. A wrong CC is still accepted
-when both candidates overlap poorly (see Known limits in CLAUDE.md).
+a degree-d polynomial extrapolates poorly at t=±1.
 """
 function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbose::Int=0)
     n_dims = nDims(smld)
@@ -1311,20 +1396,14 @@ function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbos
     n_datasets < 2 && return
     model.inter[1].dm .= 0.0
 
-    # chunk d, intra removed, inter NOT applied (deepcopy: filter shares emitter refs)
-    intra_only(d) = begin
-        sd = deepcopy(filter_by_dataset(smld, d))
-        for e in sd.emitters
-            e.x = correctdrift(e.x, e.frame, model.intra[d].dm[1])
-            e.y = correctdrift(e.y, e.frame, model.intra[d].dm[2])
-            n_dims == 3 && (e.z = correctdrift(e.z, e.frame, model.intra[d].dm[3]))
-        end
-        sd
-    end
+    intra_only(d) = _intra_only_dataset(smld, model, d)
 
-    n_cc = 0; n_ep = 0
+    n_cc = 0; n_ep = 0; n_union = 0
+    unmeasured = Int[]   # chunks whose boundary shift no measurement significantly supported
     prev = intra_only(1)
     last = 1
+    # every chunk placed so far, in the corrected frame: the reference of last resort
+    placed = copy(prev.emitters)
     for nn in 2:n_datasets
         cur = intra_only(nn)
         # Reference = last chunk with localizations placed in the corrected frame.
@@ -1351,32 +1430,162 @@ function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbos
             permutedims([Float64[e.x for e in ref.emitters] Float64[e.y for e in ref.emitters]]) :
             permutedims([Float64[e.x for e in ref.emitters] Float64[e.y for e in ref.emitters] Float64[e.z for e in ref.emitters]])
         tree = KDTree(refmat; leafsize=10)
-        ov_ep = _overlap_score(cur, inter_ep, tree, _CC_VERIFY_RADIUS, n_dims)
+        in_ep = _overlap_inliers(cur, inter_ep, tree, _CC_VERIFY_RADIUS, n_dims)
 
         # CC-measured candidate: rigid shift of cur onto the corrected ref = full inter[n].
         # Fine histogram (20 nm) — coarse bins lose the overlap contest to the smooth
         # endpoint prediction at clean boundaries even though CC is globally better.
         cc = findshift(ref, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
-        if !_cc_too_far(cc)
+        # cc places cur against the already placed ref, so it is cumulative: the 5 μm limit
+        # applies to the step at this boundary (before 0.2.11 it applied to the placement, and
+        # chunks 3 μm apart each were stopped at the second boundary)
+        used_ep = true
+        measured = false   # the placement's overlap with what is already placed beats chance
+        # A cross-correlation picks the best of many shifts, so it overlaps a few sites even
+        # where the chunks share nothing; a placement counts as measured only where its
+        # occupancy beats that chance level significantly (`_beats_chance`).
+        w_all = _occupancy_weights(cur)
+        chance = _chance_occupancy(cur, ref, w_all, n_dims)
+        if !_cc_too_far(cc .- model.inter[last].dm)
             inter_cc = Float64[Float64(cc[k]) for k in 1:n_dims]
-            ov_cc = _overlap_score(cur, inter_cc, tree, _CC_VERIFY_RADIUS, n_dims)
-            # Prefer the CC measurement: take endpoint only when CC overlap is clearly
-            # worse (a real lock-on failure), not on a marginal edge — endpoint errors
-            # chain down the sequence, so CC wins globally even when slightly behind at a
-            # single boundary.
-            if ov_cc >= ov_ep - 0.05
-                model.inter[nn].dm .= inter_cc; n_cc += 1
+            in_cc = _overlap_inliers(cur, inter_cc, tree, _CC_VERIFY_RADIUS, n_dims)
+            w = _occupancy_weights(cur, _disagreeing(in_cc, in_ep))
+            verbose > 1 && @info("SMLMDriftCorrection: chunk $nn sites: CC $(round(_occupancy(w_all, in_cc); digits = 1)), " *
+                                 "endpoint $(round(_occupancy(w_all, in_ep); digits = 1)), chance $(round(chance; digits = 1)) " *
+                                 "of $(round(sum(w_all); digits = 1))")
+            # The CC is taken where it agrees with the endpoint candidate (within the overlap
+            # radius), or where it overlaps the previous chunk at significantly more sites than
+            # the endpoint candidate and than chance. Before 0.2.11 it was taken unless it
+            # overlapped clearly less, so where both overlapped only at chance (sparse chunks of
+            # 1000 frames sharing 0-3% of their sites) a noise peak placed a chunk microns off.
+            if norm(inter_cc .- inter_ep) <= _CC_VERIFY_RADIUS
+                model.inter[nn].dm .= inter_cc; n_cc += 1; used_ep = false
+                measured = _beats_chance(_occupancy(w_all, in_cc), chance)
+            elseif _overlap_leads(in_cc, in_ep; z = _TIE_Z, w = w) && _beats_chance(_occupancy(w_all, in_cc), chance)
+                model.inter[nn].dm .= inter_cc; n_cc += 1; used_ep = false; measured = true
             else
                 model.inter[nn].dm .= inter_ep; n_ep += 1
+                measured = _beats_chance(_occupancy(w_all, in_ep), chance)
             end
         else
             model.inter[nn].dm .= inter_ep; n_ep += 1
+            measured = _beats_chance(_occupancy(w_all, in_ep), chance)
+        end
+        # Endpoint chaining extrapolates the previous chunk's polynomial, which is far off when
+        # that chunk was observed in only part of its frames, and every later chunk follows it.
+        # Where it was not confirmed, cross-correlate against every chunk placed so far; where
+        # that overlaps them significantly better than the endpoint candidate and than chance, it
+        # places this chunk (a middle chunk seen in 200 of its 2000 frames put the next, fully
+        # observed chunk 7.6 μm off; against chunk 1, 2 nm).
+        if used_ep && !measured
+            placed_smld = typeof(smld)(placed, smld.camera, smld.n_frames, 1, copy(smld.metadata))
+            cc_u = findshift(placed_smld, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
+            if !_cc_too_far(cc_u .- model.inter[last].dm)
+                inter_u = Float64[Float64(cc_u[k]) for k in 1:n_dims]
+                tree_u = _coord_tree(placed_smld, n_dims)
+                in_u = _overlap_inliers(cur, inter_u, tree_u, _CC_VERIFY_RADIUS, n_dims)
+                in_ep_u = _overlap_inliers(cur, inter_ep, tree_u, _CC_VERIFY_RADIUS, n_dims)
+                chance_u = _chance_occupancy(cur, placed_smld, w_all, n_dims)
+                if norm(inter_u .- inter_ep) > _CC_VERIFY_RADIUS &&
+                   _overlap_leads(in_u, in_ep_u; z = _TIE_Z, w = _occupancy_weights(cur, _disagreeing(in_u, in_ep_u))) &&
+                   _beats_chance(_occupancy(w_all, in_u), chance_u)
+                    model.inter[nn].dm .= inter_u; n_ep -= 1; n_union += 1; measured = true
+                end
+            end
+        end
+        measured || push!(unmeasured, nn)
+        verbose > 1 && @info("SMLMDriftCorrection: chunk $nn placed at $(round.(1000 .* model.inter[nn].dm; digits = 1)) nm " *
+                             "(endpoint candidate $(round.(1000 .* inter_ep; digits = 1)) nm; measured = $measured)")
+        for e in cur.emitters
+            ec = deepcopy(e)
+            ec.x -= model.inter[nn].dm[1]; ec.y -= model.inter[nn].dm[2]
+            n_dims == 3 && (ec.z -= model.inter[nn].dm[3])
+            push!(placed, ec)
         end
         prev = cur; last = nn
     end
     verbose > 0 && @info("SMLMDriftCorrection: continuous CC-seed — $n_cc/$(n_datasets-1) " *
-                         "boundaries from cross-correlation, $n_ep from endpoint fallback")
+                         "boundaries from cross-correlation, $n_union against all earlier chunks, " *
+                         "$n_ep from endpoint fallback")
+    isempty(unmeasured) || @warn("SMLMDriftCorrection: continuous mode could not measure the shift into " *
+        "chunk(s) $(unmeasured): too few localizations shared with the chunks before; it is " *
+        "extrapolated from the drift polynomials. Longer chunks share more.")
     return
+end
+
+"""
+Whether occupancy `occ` exceeds the chance level `chance` (`_chance_occupancy`) significantly:
+by more than `_TIE_Z` standard deviations of a Poisson count with mean `chance` (plus one, so
+that a single coincident site is not evidence where chance is near zero).
+"""
+_beats_chance(occ, chance) = occ - chance > _TIE_Z * sqrt(chance + 1)
+
+"""
+Occupancy (`_occupancy` with weights `w`) that `cur` reaches by chance at the best capped
+cross-correlation shift against `ref`: the shift and overlap are taken against `ref`
+point-reflected about the camera field's center, which keeps its density and shares no
+structure with `cur`. The cross-correlation picks the best of many shifts, so its overlap
+exceeds that at a fixed shift even where nothing is shared.
+"""
+function _chance_occupancy(cur::SMLD, ref::SMLD, w::Vector{Float64}, n_dims::Int)
+    refl = deepcopy(ref)
+    cx = (first(refl.camera.pixel_edges_x) + last(refl.camera.pixel_edges_x)) / 2
+    cy = (first(refl.camera.pixel_edges_y) + last(refl.camera.pixel_edges_y)) / 2
+    for e in refl.emitters
+        e.x = 2cx - e.x
+        e.y = 2cy - e.y
+    end
+    cc0 = findshift(refl, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
+    in0 = _overlap_inliers(cur, Float64[Float64(cc0[k]) for k in 1:n_dims],
+                           _coord_tree(refl, n_dims), _CC_VERIFY_RADIUS, n_dims)
+    return _occupancy(w, in0)
+end
+
+"""
+Chunk `d` of `smld` with its intra polynomial removed and no inter shift applied (a copy:
+`filter_by_dataset` shares the emitters).
+"""
+function _intra_only_dataset(smld::SMLD, model::LegendrePolynomial, d::Int)
+    sd = deepcopy(filter_by_dataset(smld, d))
+    n_dims = nDims(smld)
+    for e in sd.emitters
+        e.x = correctdrift(e.x, e.frame, model.intra[d].dm[1])
+        e.y = correctdrift(e.y, e.frame, model.intra[d].dm[2])
+        n_dims == 3 && (e.z = correctdrift(e.z, e.frame, model.intra[d].dm[3]))
+    end
+    return sd
+end
+
+"""
+After the continuous entropy refine, chunk by chunk in order: where the refined shift overlaps
+the previous chunk with localizations, as finally placed, less than the shift the refine started
+from (`seeds[nn]`: the boundary measurement, or the previous iteration's shift) by more than
+0.05 of the chunk's localizations, keep the seed. The inter cost's pull from unrelated
+neighbors is unbounded, and on hand-built data the refine left a correct 60 nm measurement for
+93 nm, with no site of the chunk left within 30 nm of the previous chunk.
+"""
+function _keep_seed_if_refine_loses_overlap!(model::LegendrePolynomial, smld::SMLD,
+                                             seeds::Vector{Vector{Float64}})
+    n_dims = nDims(smld)
+    last = 0
+    for nn in 1:smld.n_datasets
+        cur = _intra_only_dataset(smld, model, nn)
+        isempty(cur.emitters) && continue
+        if last > 0
+            ref = _intra_only_dataset(smld, model, last)
+            for e in ref.emitters
+                e.x -= model.inter[last].dm[1]; e.y -= model.inter[last].dm[2]
+                n_dims == 3 && (e.z -= model.inter[last].dm[3])
+            end
+            tree = _coord_tree(ref, n_dims)
+            if _overlap_score(cur, model.inter[nn].dm, tree, _CC_VERIFY_RADIUS, n_dims) <
+               _overlap_score(cur, seeds[nn], tree, _CC_VERIFY_RADIUS, n_dims) - 0.05
+                model.inter[nn].dm .= seeds[nn]
+            end
+        end
+        last = nn
+    end
+    return model
 end
 
 """
@@ -1487,15 +1696,18 @@ function _entropy_progress(prev::Real, current::Real, constant::Real)
 end
 
 """
-The drift-independent part of `_compute_entropy`: the mean entropy of the localizations'
-Gaussians (`_component_entropy_mean`), which correction does not change.
+The drift-independent part of `_compute_entropy(smld, maxn)`, its value were every
+localization to coincide with its k = min(maxn, N - 1) nearest others: the mean entropy of the
+localizations' Gaussians (`_component_entropy_mean`), which correction does not change, plus
+log(N / (k + 1)). The entropy less this is the drift-dependent part,
+log(k + 1) - mean log(1 + Σ_j exp(-KL_ij)), between 0 and log(k + 1).
 """
-function _entropy_constant(smld::SMLD)
+function _entropy_constant(smld::SMLD, maxn::Int)
     σ_x = Float64[e.σ_x for e in smld.emitters]
     σ_y = Float64[e.σ_y for e in smld.emitters]
-    if nDims(smld) == 3
-        return _component_entropy_mean(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters])
-    else
-        return _component_entropy_mean(σ_x, σ_y)
-    end
+    N = length(σ_x)
+    k = min(maxn, N - 1)
+    h = nDims(smld) == 3 ? _component_entropy_mean(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters]) :
+                           _component_entropy_mean(σ_x, σ_y)
+    return h + log(N / (k + 1))
 end

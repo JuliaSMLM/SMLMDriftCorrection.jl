@@ -234,7 +234,12 @@ end
 "Significance (`_overlap_leads` z) of the winner's site-level lead above which entropy cannot override it."
 const _TIE_Z = 2.0
 
-"Relative tolerance within which two entropy costs count as equal (`_arbitrate`)."
+"""
+Relative tolerance within which two entropy costs count as equal (`_arbitrate`). The costs it
+compares are shift-dependent means (`_arbiter_cost` and `align_smld` subtract the σ-only
+offset); before 0.2.11 they carried an offset summed over the localizations, which widened the
+tie window with their number (at 25,000 sites a 20 nm better shift counted as a tie).
+"""
 const _COST_RTOL = 1e-10
 
 """
@@ -289,11 +294,16 @@ function _arbiter_cost(model::LegendrePolynomial, smld::SMLD, snap::SMLD, d::Int
     return function (θ)
         if setup[] === nothing
             scratch = InterShift(nDims(smld), zeros(nDims(smld)))
-            setup[] = _inter_entropy_cost(model, smld, snap, d, others, maxn, scratch)
+            em = [e for e in smld.emitters if e.dataset == d]
+            σx = Float64[e.σ_x for e in em]; σy = Float64[e.σ_y for e in em]
+            c0 = nDims(smld) == 3 ? entropy_HD(σx, σy, Float64[e.σ_z for e in em]) : entropy_HD(σx, σy)
+            setup[] = (_inter_entropy_cost(model, smld, snap, d, others, maxn, scratch), c0)
         end
-        (cost, state, _) = setup[]
+        ((cost, state, _), c0) = setup[]
         state.needs_initial_build = true
-        return cost(Float64.(θ))
+        # the shift-dependent part: the cost less its σ-only offset, a sum over the dataset's
+        # localizations that would scale the tie tolerance with their number
+        return cost(Float64.(θ)) - c0
     end
 end
 

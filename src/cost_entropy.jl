@@ -320,7 +320,8 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
         out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return _component_entropy_mean(σ_x, σ_y) - out / N
+    # weight 1/N of the mixture: out sums log((1 + Σ)/(maxn + 1)), so add log(N/(maxn + 1))
+    return _component_entropy_mean(σ_x, σ_y) - out / N + log(T(N) / T(maxn + 1))
 end
 
 """
@@ -356,7 +357,7 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
         out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return _component_entropy_mean(σ_x, σ_y, σ_z) - out / N
+    return _component_entropy_mean(σ_x, σ_y, σ_z) - out / N + log(T(N) / T(maxn + 1))
 end
 
 # ============================================================================
@@ -368,11 +369,12 @@ Entropy upper bound based on maxn nearest neighbors of each localization (2D).
 
 Returns the bound per localization, in nats: the mean entropy of the localizations' Gaussians
 (`_component_entropy_mean`) minus the mean over localizations i of
-`log((1 + Σ_j exp(-D(p_i ‖ p_j))) / (maxn + 1))`, j over i's `maxn` nearest other
-localizations, the 1 being i's own term. The bound of Cnossen et al. (2021) normalizes the sum
-by N and runs it over every localization; with `maxn + 1` terms kept the value is a
-nearest-neighbor approximation that does not depend on N. Before 0.2.11 it left out the own
-term and added the drift-independent `entropy_HD` sum instead of the mean component entropy.
+`log((1 + Σ_j exp(-D(p_i ‖ p_j))) / N)`, j over i's `maxn` nearest other localizations, the 1
+being i's own term. This is the bound of Cnossen et al. (2021) with each localization's sum
+cut to itself and its `maxn` nearest others; the terms left out are positive, so the value
+stays an upper bound on the entropy of the mixture of the N Gaussians. Before 0.2.11 it left
+out the own term, normalized by `maxn` instead of N, and added the drift-independent
+`entropy_HD` sum instead of the mean component entropy.
 
 # Arguments
 - x, y: Vectors of localization positions

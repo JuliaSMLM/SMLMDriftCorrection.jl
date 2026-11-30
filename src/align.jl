@@ -346,9 +346,11 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             entropy_cost(θ0)
             state.allow_rebuild = false
         end
+        # the arbiter compares the shift-dependent part (`_COST_RTOL`): the cost less its σ-only offset
+        c0 = ndims_ref == 2 ? entropy_HD(σ_x_i, σ_y_i) : entropy_HD(σ_x_i, σ_y_i, σ_z_i)
         cost = θ -> begin
             state.needs_initial_build = true
-            entropy_cost(θ)
+            entropy_cost(θ) - c0
         end
         shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
                                   tree_ref, ndims_ref, cost)
