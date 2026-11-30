@@ -17,7 +17,7 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 
 A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
 
-The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement < 1e-4, both modes). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
+The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy is undone and ends the loop. Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
 
 ## Types
 
@@ -198,7 +198,7 @@ Extract drift trajectory from fitted model for plotting.
 
 **Keywords:**
 - `dataset`: specific dataset to extract (default: all)
-- `frames`: frame range to evaluate (default: 1:n_frames)
+- `frames`: frame range to evaluate within each dataset (default: all of its frames; the chunks of a chunked continuous run can differ in length). With several datasets the returned `frames` are global: a dataset's frame plus the frames of all datasets before it
 - `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints; this leaves out the inter shifts (in continuous mode, the shift measured at each chunk boundary), so it is not the applied correction
 
 **Returns:** `(frames, x, y, dataset)` or `(frames, x, y, z, dataset)` for 3D
