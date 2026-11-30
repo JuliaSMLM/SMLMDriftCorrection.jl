@@ -127,7 +127,7 @@ Two modes:
   cycle when drift is small.
 
 # Keyword Arguments
-- `skip_init=false`: skip random re-init (warm-started externally)
+- `skip_init=false`: keep the coefficients `intra` holds (warm-started externally) instead of starting at zero
 - `ref_coords=nothing`: `NamedTuple` with full-array handoff (one allocation
   per caller, no per-dataset copies).
     - 2D: `(x_all, y_all, σ_x_all, σ_y_all, ds_all, exclude_dataset)`
@@ -172,9 +172,13 @@ function findintra!(intra::AbstractIntraDrift,
     # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
     # chunk); the prior's end target applies at its last frame.
     nframes = _frame_count(intra)
-    # Initialize with small random values (unless warmstarted externally)
+    # A cold start begins at zero drift (unless warm-started externally). Before 0.2.11 it began
+    # at random coefficients of about 10 nm, from which both candidates below could land in a
+    # basin the zero start avoids (a stationary hand-built sample, 70.6 nm on 1 of 40 starts).
     if !skip_init
-        initialize_random!(intra, 0.01, nframes)
+        for p in intra.dm
+            fill!(p.coefficients, 0.0)
+        end
     end
 
     # Convert to parameter vector for optimization
@@ -540,10 +544,8 @@ when needed, then refines with entropy optimization.
 - `precomputed_corrected`: pre-corrected SMLD (skips `correctdrift` call). Use when
   calling from threaded loops where `correctdrift` can be computed once outside the loop.
 - `regularization_target`: target shift to regularize towards (default: nothing)
-- `regularization_lambda`: regularization strength λ = 1/σ² (default: 0.0). Cost becomes
-  entropy + λ/(2N)·||shift - target||², N the dataset's localizations: a Gaussian prior of
-  variance σ² on the shift, weighted as a log-posterior against the per-localization mean
-  cost.
+- `regularization_lambda`: regularization strength (default: 0.0)
+  Cost becomes: entropy + λ*||shift - target||²
 - `cc_init`: when the current shift is exactly zero, seed the optimizer from a
   capped cross-correlation instead (default: true). Pass `false` when the caller has
   already chosen the seed, zero included (`_cc_primary_inter!`).
@@ -566,7 +568,7 @@ function findinter!(dm::AbstractIntraInter,
 
     setup = _inter_entropy_cost(dm, smld_uncorrected, smld_corrected, dataset_n, ref_datasets, maxn, inter)
     setup === nothing && return 0.0
-    (entropy_cost, state, N_n) = setup
+    (entropy_cost, state, _) = setup
 
     # Initial guess: use current inter value if non-zero (or if the caller chose it,
     # cc_init=false), otherwise try CC. This allows the second pass to refine from the
@@ -602,13 +604,9 @@ function findinter!(dm::AbstractIntraInter,
         end
     end
 
-    # Add regularization if specified: cost = entropy + λ/(2N_n)·||θ - target||², the
-    # Gaussian prior's gap²/(2σ²) against a data term that is the mean over the dataset's N_n
-    # localizations (as the intra boundary prior). With λ on the mean directly the prior
-    # outweighed the data term the self term keeps bounded.
+    # Add regularization if specified: cost = entropy + λ*||θ - target||²
     if regularization_target !== nothing && regularization_lambda > 0.0
-        w_reg = regularization_lambda / (2 * N_n)
-        myfun = θ -> entropy_cost(θ) + w_reg * sum((θ .- regularization_target).^2)
+        myfun = θ -> entropy_cost(θ) + regularization_lambda * sum((θ .- regularization_target).^2)
     else
         myfun = entropy_cost
     end
@@ -619,8 +617,8 @@ function findinter!(dm::AbstractIntraInter,
     # Determinism: each optimize() call sees a frozen KDTree. The outer loop rebuilds
     # neighbors only between optimize() calls, after the shift has moved beyond
     # rebuild_threshold. This keeps BFGS's gradient approximation consistent — the
-    # function is not mutating underneath the optimizer.
-    opt = Optim.Options(iterations=10000, g_abstol=1e-8, show_trace=false)
+    # function is not mutating underneath the optimizer. BFGS runs with Optim's default
+    # options.
     # Trigger the initial KDTree build at θ0 while allow_rebuild=true, then freeze.
     state.allow_rebuild = true
     entropy_cost(θ0)

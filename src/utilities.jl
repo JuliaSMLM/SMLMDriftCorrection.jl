@@ -176,8 +176,9 @@ Extract drift trajectory from a drift model for plotting.
 # Arguments
 - `model`: Polynomial or LegendrePolynomial drift model
 - `dataset`: specific dataset to extract (default: all datasets)
-- `frames`: frame range to evaluate within each dataset (default: all of each dataset's
-  frames; the chunks of a chunked continuous run can differ in length)
+- `frames`: frame range to evaluate within each dataset; frames past a dataset's own are left
+  out (default: all of each dataset's frames; the chunks of a chunked continuous run can
+  differ in length)
 - `cumulative`: if true, chain datasets end-to-end by joining their polynomial endpoints,
   leaving out the inter shifts. Useful for registered acquisitions where you want to
   visualize what drift would look like without stage registration. In continuous mode
@@ -231,7 +232,7 @@ function drift_trajectory(model::AbstractIntraInter;
         # All datasets
         datasets_to_process = 1:model.ndatasets
     end
-    ds_frames(ds) = frames !== nothing ? frames : 1:counts[ds]
+    ds_frames(ds) = frames !== nothing ? filter(f -> 1 <= f <= counts[ds], frames) : 1:counts[ds]
 
     # Preallocate output arrays
     total_points = sum(ds -> length(ds_frames(ds)), datasets_to_process)

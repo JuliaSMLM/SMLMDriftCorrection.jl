@@ -8,6 +8,21 @@ https://doi.org/10.1364/OE.426620
 Optimized for minimal allocations - uses scalar operations in inner loops.
 """
 
+# Zero-allocation logsumexp for pre-allocated buffers: log of the neighbor sum without the own
+# term, as the inter refine uses it (see costfun_entropy_inter_2D_merged)
+@inline function _logsumexp(x::AbstractVector{T}, n::Int) where T
+    m = x[1]
+    @inbounds for i in 2:n
+        xi = x[i]
+        m = ifelse(xi > m, xi, m)
+    end
+    s = zero(T)
+    @inbounds for i in 1:n
+        s += exp(x[i] - m)
+    end
+    return m + log(s)
+end
+
 """
     _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
 
@@ -39,20 +54,13 @@ end
 # ============================================================================
 
 """
-H_i(D) is the entropy of the distribution p(r), where
-D = {d(1),...,d(L)} is the drift at all frames (1 to L).
-The quantity below is Gaussian Mixture Model single components
-**summed** over all localizations provided (total Shannon entropy, not per-point).
-
-σ_x and σ_y are localization uncertainties.
-
-!!! warning "Scale note"
-    `entropy_HD` returns a sum of size ~N, while the neighbor divergence term
-    used in `entropy1_*`/`ub_entropy` is averaged per-localization (`out / N`).
-    The formula `entropy_HD - out/N` is therefore **dominated by the H(D) term**
-    as N grows — by design, since `entropy_HD` is θ-independent and is only a
-    constant offset for the optimizer. If you want a dataset-size-independent
-    number for diagnostics, divide by `length(σ_x)`.
+The drift-independent constant the fit costs carry: a sum over the localizations of
+`0.5 log(2πe) + 0.5 log(σ_x σ_y)` (3D: `σ_x σ_y σ_z`). It is not the entropy of the mixture's
+components (a K-dimensional Gaussian's is `(K/2) log(2πe) + Σ_k log σ_k`, see
+`_component_entropy_mean`), and the costs add it to a per-localization mean, so it
+dominates their value as N grows. It only offsets them: the fits' minima and the comparisons
+between candidates do not depend on it. The overlap arbiter's tie tolerance (`_COST_RTOL`)
+is relative to the cost and so scales with it.
 """
 function entropy_HD(σ_x::Vector{T}, σ_y::Vector{T}) where {T<:Real}
     c = T(0.5) * log(T(2) * T(π) * T(ℯ))
@@ -70,6 +78,29 @@ function entropy_HD(σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T}) where {T<
         out += c + T(0.5) * log(σ_x[i] * σ_y[i] * σ_z[i])
     end
     return out
+end
+
+"""
+    _component_entropy_mean(σ_x, σ_y[, σ_z]) -> T
+
+Mean over the localizations of the differential entropy of each one's Gaussian,
+`(K/2) log(2πe) + Σ_k log σ_k` for K axes: the first term of the entropy bound of
+Cnossen et al. (2021), which `ub_entropy` reports per localization.
+"""
+function _component_entropy_mean(σ_x::Vector{T}, σ_y::Vector{T}) where {T<:Real}
+    out = T(0)
+    @inbounds for i in eachindex(σ_x)
+        out += log(σ_x[i] * σ_y[i])
+    end
+    return log(T(2) * T(π) * T(ℯ)) + out / length(σ_x)
+end
+
+function _component_entropy_mean(σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T}) where {T<:Real}
+    out = T(0)
+    @inbounds for i in eachindex(σ_x)
+        out += log(σ_x[i] * σ_y[i] * σ_z[i])
+    end
+    return T(1.5) * log(T(2) * T(π) * T(ℯ)) + out / length(σ_x)
 end
 
 # ============================================================================
@@ -289,7 +320,7 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
         out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return entropy_HD(σ_x, σ_y) - out / N
+    return _component_entropy_mean(σ_x, σ_y) - out / N
 end
 
 """
@@ -325,7 +356,7 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
         out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return entropy_HD(σ_x, σ_y, σ_z) - out / N
+    return _component_entropy_mean(σ_x, σ_y, σ_z) - out / N
 end
 
 # ============================================================================
@@ -335,9 +366,13 @@ end
 """
 Entropy upper bound based on maxn nearest neighbors of each localization (2D).
 
-Returns `entropy_HD(σ_x, σ_y) - out/N`, where the first term is a **sum** over
-N localizations and the second is a per-localization average. The result scales
-with N through the `entropy_HD` term; divide by `length(x)` for per-locus bits.
+Returns the bound per localization, in nats: the mean entropy of the localizations' Gaussians
+(`_component_entropy_mean`) minus the mean over localizations i of
+`log((1 + Σ_j exp(-D(p_i ‖ p_j))) / (maxn + 1))`, j over i's `maxn` nearest other
+localizations, the 1 being i's own term. The bound of Cnossen et al. (2021) normalizes the sum
+by N and runs it over every localization; with `maxn + 1` terms kept the value is a
+nearest-neighbor approximation that does not depend on N. Before 0.2.11 it left out the own
+term and added the drift-independent `entropy_HD` sum instead of the mean component entropy.
 
 # Arguments
 - x, y: Vectors of localization positions

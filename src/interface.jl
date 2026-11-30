@@ -22,7 +22,9 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `maxn=100`: Maximum number of neighbors for entropy calculation
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
-- `warm_start=nothing`: Previous model for warm starting optimization
+- `warm_start=nothing`: Previous model for warm starting optimization. It must have as many
+  datasets (after chunking) and spatial dimensions as the input (else `ArgumentError`); it
+  takes the input's frame counts, so its coefficients only seed the fit
 - `verbose=0`: Verbosity level (0=quiet, 1=info, 2=debug)
 - `auto_roi=false`: Set to `true` for faster (but slightly less accurate) estimation using a dense ROI subset
 - `σ_loc=0.010`: Typical localization precision (μm) for ROI sizing
@@ -35,7 +37,7 @@ entropy-based cost function and adaptive KDTree neighbor building.
 # Quality Tiers
 - `:fft`: Fast cross-correlation only (~10x faster, less accurate)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
-- `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement < 1e-4, both dataset modes)
+- `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy is undone and ends the loop
 
 # Returns
 Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
@@ -44,8 +46,8 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `backend`: Computation backend (`:cpu`)
 - `iterations`: Number of iterations completed
 - `converged`: Whether convergence was achieved
-- `entropy`: Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number
-- `history`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `entropy`: Final entropy bound per localization, in nats (lower is sharper)
+- `history`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 
 # Errors
@@ -138,6 +140,11 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         end
     end
 
+    # Frames in each dataset (chunks of one acquisition can differ in length: the last takes
+    # the remainder)
+    frame_counts = chunk_info === nothing ? fill(smld_work.n_frames, smld_work.n_datasets) :
+                                            _chunk_frame_counts(chunk_info)
+
     # Handle automatic ROI subsampling for faster estimation
     smld_estimation = smld_work
     roi_indices = nothing  # Track which indices were used (nothing if not subsampled)
@@ -150,11 +157,22 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
 
         # Only subsample if we have significantly more data than needed (2x threshold)
         if n_locs_total > 2 * n_locs_required
-            roi_indices = find_dense_roi(smld_work, n_locs_required)
-            smld_estimation = filter_emitters(smld_work, roi_indices)
-            _warn_datasets_outside_roi(smld_work, smld_estimation)
-            if verbose > 0
-                @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
+            roi = find_dense_roi(smld_work, n_locs_required)
+            smld_roi = filter_emitters(smld_work, roi)
+            # The fit applies each dataset's polynomial to all its localizations, so the region
+            # must hold localizations of each dataset wherever in time it has any; elsewhere the
+            # polynomial is extrapolated (a chunk seen by the region in 200 of its 2000 frames
+            # put its other localizations 4.4 μm off). Otherwise fit all localizations.
+            uncovered = _roi_frame_gaps(smld_work, smld_roi, frame_counts)
+            if isempty(uncovered)
+                roi_indices = roi
+                smld_estimation = smld_roi
+                if verbose > 0
+                    @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
+                end
+            elseif verbose > 0
+                @info("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
+                      "$(uncovered) without localizations; fitting all $n_locs_total localizations")
             end
         elseif verbose > 1
             @info("SMLMDriftCorrection: auto_roi not applied (have $n_locs_total, need $n_locs_required)")
@@ -164,6 +182,11 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     # Create drift model (or use warm start)
     # Model is always created from full smld_work to preserve dataset structure
     if warm_start !== nothing
+        warm_start.ndatasets == smld_work.n_datasets ||
+            throw(ArgumentError("warm_start has $(warm_start.ndatasets) datasets, the input " *
+                                "$(smld_work.n_datasets) (after chunking)"))
+        warm_start.intra[1].ndims == nDims(smld_work) ||
+            throw(ArgumentError("warm_start is $(warm_start.intra[1].ndims)D, the input $(nDims(smld_work))D"))
         driftmodel = deepcopy(warm_start)
         if verbose > 0
             @info("SMLMDriftCorrection: using warm start from previous model")
@@ -171,12 +194,12 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     else
         driftmodel = LegendrePolynomial(smld_work; degree=degree)
     end
-    # Chunks of one acquisition can differ in length (the last takes the remainder): each
-    # chunk's polynomials span its own frames, so its end is its last frame, not the
-    # longest chunk's.
-    if chunk_info !== nothing && driftmodel.ndatasets == smld_work.n_datasets
-        _set_frame_counts!(driftmodel, _chunk_frame_counts(chunk_info))
-    end
+    # Each dataset's polynomials span its own frames, so a chunk's end is its last frame, not
+    # the longest chunk's. A warm start takes this input's frame counts (it may come from data
+    # chunked or framed differently; its coefficients then only seed the fit, and a model from
+    # a 300-frame run seeding a 600-frame one threw a DomainError past frame 300).
+    _set_frame_counts!(driftmodel, frame_counts)
+    driftmodel.n_frames = smld_work.n_frames
 
     # Preserve warm-started intra coefficients by skipping random init in findintra!
     skip_init = warm_start !== nothing
@@ -296,9 +319,9 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     if model.intra[1].ndims != nDims(smld_work)
         throw(ArgumentError("Cannot continue: input and previous model have different spatial dimensions"))
     end
-    # Each chunk's polynomials span its own frames (a model from before 0.2.11 has the
-    # longest chunk's count on every chunk).
-    chunk_info !== nothing && _set_frame_counts!(model, _chunk_frame_counts(chunk_info))
+    # The model keeps its own frame counts: its coefficients are defined on them, and changing a
+    # count would change the correction before any fit (a model from before 0.2.11 has the
+    # longest chunk's count on every chunk, and continues with it).
 
     # Continue with iterative refinement
     iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
@@ -551,14 +574,18 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
         reg_lambda = _estimate_continuous_lambda(model, verbose)
         warmstart_values = [copy(model.inter[nn].dm) for nn in 1:smld.n_datasets]
         precomputed = correctdrift(smld, model)
+        # The refine starts at the measured shift (cc_init = false): a boundary measured as
+        # exactly zero is kept as the seed, not replaced by a cross-correlation against chunk 1.
         Threads.@threads for nn = 2:smld.n_datasets
             findinter!(model, smld, nn, [1], maxn;
                 precomputed_corrected = precomputed,
-                regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda)
+                regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda,
+                cc_init = false)
         end
         for nn = 2:smld.n_datasets
             findinter!(model, smld, nn, collect(1:(nn-1)), maxn;
-                regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda)
+                regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda,
+                cc_init = false)
         end
         _normalize_continuous!(model)
     end
@@ -613,18 +640,10 @@ function _driftcorrect_iterative!(model::LegendrePolynomial, smld::SMLD,
     _driftcorrect_singlepass!(model, smld, dataset_mode, maxn, verbose, shift_scale;
                               skip_init=skip_init, warned=warned)
 
-    # Compute initial entropy
-    smld_corrected = correctdrift(smld, model)
-    initial_entropy = _compute_entropy(smld_corrected, maxn)
-    history = Float64[initial_entropy]
-
-    if verbose > 0
-        @info("SMLMDriftCorrection: initial entropy = $initial_entropy")
-    end
-
-    # Continue with iterative refinement
+    # Continue with iterative refinement (its history starts with the entropy after the
+    # singlepass start, computed inside)
     result = _driftcorrect_iterate!(model, smld, dataset_mode, maxn, max_iterations - 1,
-                                     convergence_tol, verbose, 1, history, shift_scale; warned=warned)
+                                     convergence_tol, verbose, 1, Float64[], shift_scale; warned=warned)
 
     # Automatic warm-start retry if not converged: the iterative loop can get
     # stuck in a local minimum where intra and inter fight each other. Restarting
@@ -662,6 +681,12 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
     iteration = starting_iteration
     # The drift-independent part of the monitored entropy (see the plateau test below)
     entropy_constant = _entropy_constant(smld)
+    # Each pass is compared with the entropy of the model it started from, on this call's data
+    # and maxn: an incoming history can be empty (a :singlepass result continued) or computed on
+    # other data or another maxn (a continuation). It joins the history when it is not its last
+    # entry already.
+    prev_entropy = _compute_entropy(correctdrift(smld, model), maxn)
+    (isempty(history) || history[end] != prev_entropy) && push!(history, prev_entropy)
 
     for iter = 1:max_iterations
         iteration += 1
@@ -835,7 +860,8 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
             Threads.@threads for nn = 2:n_datasets
                 findinter!(model, smld, nn, collect(setdiff(1:n_datasets, nn)), maxn;
                     precomputed_corrected = precomputed,
-                    regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda)
+                    regularization_target = warmstart_values[nn], regularization_lambda = reg_lambda,
+                    cc_init = false)
             end
             _normalize_continuous!(model)
         end
@@ -864,16 +890,17 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # refinement being cut short.
         #
         # The improvement is relative to the drift-dependent part of the entropy, the mean
-        # neighbor term (between 0 and log(k + 1) per localization). The whole entropy adds
-        # the drift-independent entropy_HD, a sum over the localizations that dominates it,
-        # so relative to the whole every pass looked like a plateau and the loop stopped
-        # after its second pass (before 0.2.11).
+        # neighbor term (between 0 and log(k + 1) per localization). Before 0.2.11 the entropy
+        # added the drift-independent entropy_HD, a sum over the localizations that dominated
+        # it, and relative to the whole every pass looked like a plateau: the loop stopped
+        # after its second pass.
         #
         # A pass that raises the entropy is undone: the model before it is kept and the loop
         # stops, since the next pass would start from that same model. history then ends
         # with the kept model's entropy.
-        if length(history) >= 2
-            rel_impr = _entropy_progress(history[end-1], current_entropy, entropy_constant)
+        begin
+            rel_impr = _entropy_progress(prev_entropy, current_entropy, entropy_constant)
+            prev_entropy = current_entropy
             if rel_impr < 0
                 for n in 1:n_datasets
                     model.intra[n] = intra_before[n]
@@ -885,6 +912,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
                     @info("SMLMDriftCorrection: iteration $iteration raised the entropy " *
                           "(relative change $(round(-rel_impr, sigdigits=2))); kept the model before it")
                 end
+                iteration -= 1  # info.iterations counts the kept passes, as info.history does
                 break
             elseif rel_impr < _ENTROPY_REL_TOL
                 converged = true
@@ -937,24 +965,28 @@ end
 # ============================================================================
 
 """
-Warn when `auto_roi` leaves a dataset that has localizations with none in its region: that
-dataset keeps its starting model (zero, a warm start's, or in continuous mode a shift chained
-from its neighbor), which no localization of its own has fit. Returns the datasets left out.
+    _roi_frame_gaps(full, roi, frame_counts; nbins = 20) -> Vector{Int}
+
+Datasets whose time the `auto_roi` region does not cover: dataset `d`'s frames
+`1:frame_counts[d]` are split into `min(nbins, frame_counts[d])` equal parts, and `d` is
+listed when a part holds localizations of `d` in `full` but none in `roi`. The fit applies a
+dataset's polynomial to all its localizations, so where the region has none of them the
+correction is the polynomial extrapolated (a dataset with no localization in the region keeps
+its starting model).
 """
-function _warn_datasets_outside_roi(full::SMLD, roi::SMLD)
-    n = full.n_datasets
-    in_full = falses(n); in_roi = falses(n)
+function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int}; nbins::Int = 20)
+    n = length(frame_counts)
+    nb = [clamp(min(nbins, frame_counts[d]), 1, nbins) for d in 1:n]
+    part(d, f) = clamp(cld(f * nb[d], max(frame_counts[d], 1)), 1, nb[d])
+    in_full = [falses(nb[d]) for d in 1:n]
+    in_roi = [falses(nb[d]) for d in 1:n]
     for e in full.emitters
-        1 <= e.dataset <= n && (in_full[e.dataset] = true)
+        1 <= e.dataset <= n && (in_full[e.dataset][part(e.dataset, e.frame)] = true)
     end
     for e in roi.emitters
-        1 <= e.dataset <= n && (in_roi[e.dataset] = true)
+        1 <= e.dataset <= n && (in_roi[e.dataset][part(e.dataset, e.frame)] = true)
     end
-    lost = findall(in_full .& .!in_roi)
-    isempty(lost) || @warn("SMLMDriftCorrection: auto_roi kept no localizations of dataset(s) $(lost) in its " *
-                           "region, so their drift is not fit to their own localizations; " *
-                           "run with auto_roi=false")
-    return lost
+    return [d for d in 1:n if any(in_full[d] .& .!in_roi[d])]
 end
 
 """
@@ -1455,15 +1487,15 @@ function _entropy_progress(prev::Real, current::Real, constant::Real)
 end
 
 """
-The drift-independent part of `_compute_entropy`: `entropy_HD` of the localization
-uncertainties, summed over the localizations (correction does not change them).
+The drift-independent part of `_compute_entropy`: the mean entropy of the localizations'
+Gaussians (`_component_entropy_mean`), which correction does not change.
 """
 function _entropy_constant(smld::SMLD)
     σ_x = Float64[e.σ_x for e in smld.emitters]
     σ_y = Float64[e.σ_y for e in smld.emitters]
     if nDims(smld) == 3
-        return entropy_HD(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters])
+        return _component_entropy_mean(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters])
     else
-        return entropy_HD(σ_x, σ_y)
+        return _component_entropy_mean(σ_x, σ_y)
     end
 end
