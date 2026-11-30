@@ -371,8 +371,11 @@ Returns the bound per localization, in nats: the mean entropy of the localizatio
 (`_component_entropy_mean`) minus the mean over localizations i of
 `log((1 + Σ_j exp(-D(p_i ‖ p_j))) / N)`, j over i's `maxn` nearest other localizations, the 1
 being i's own term. This is the bound of Cnossen et al. (2021) with each localization's sum
-cut to itself and its `maxn` nearest others; the terms left out are positive, so the value
-stays an upper bound on the entropy of the mixture of the N Gaussians. Before 0.2.11 it left
+cut to itself and its `maxn` nearest others; the terms left out are positive, so with the
+default `divmethod = "KL"` the value stays an upper bound on the entropy of the mixture of the N
+Gaussians. The bound holds for the KL divergence only: with another `divmethod` the value is
+the same expression and need not bound the entropy (two 10 nm Gaussians 20 nm apart: -6.15
+nats with "Bhattacharyya", the mixture -6.04). Before 0.2.11 it left
 out the own term, normalized by `maxn` instead of N, and added the drift-independent
 `entropy_HD` sum instead of the mean component entropy.
 

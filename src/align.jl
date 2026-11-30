@@ -236,7 +236,7 @@ end
 function _align_fft!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
     Threads.@threads for i in 2:N
-        shifts[i] = findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT)
+        shifts[i] = _cc_shift(smlds[1], smlds[i]; histbinsize=config.histbinsize)
     end
 end
 
@@ -284,7 +284,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
 
         # CC initial guess
         θ_cc = zeros(Float64, ndims_ref)
-        cc_result = Float64.(findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT))
+        cc_result = _cc_shift(smlds[1], smlds[i]; histbinsize=config.histbinsize)
         if !_cc_too_far(cc_result)
             θ_cc = cc_result
         end

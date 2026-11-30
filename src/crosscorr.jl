@@ -391,20 +391,32 @@ end
 """
 Histogram ROI shared by two SMLDs for cross-correlation, in the coordinate type `T`
 (Float32 emitters need a Float32 ROI; `histimage2D/3D` take one `T` for coordinates,
-ROI and bin size). x/y: the camera field. z (3D): the floor/ceil of the z range of
-*both* SMLDs, padded by one bin on each side. Rounding smld1's range alone collapsed a
-stack thinner than ~1 μm to a zero-depth histogram (FFTW plan error), and the padding
-keeps localizations on the lower bound, which `histimage3D`'s 1-based binning drops.
+ROI and bin size). x/y: the camera field, extended to hold the localizations of both
+SMLDs that lie outside it (padded by one bin), up to one field width beyond each edge.
+Corrected or placed coordinates (a consensus, the chunks placed so far) can lie outside
+the field, and the histogram dropped them: three chunks 3 μm apart, the sites shared by
+chunks 2 and 3 entering the field in chunk 2, put chunk 3 at 3 μm instead of 6 μm. z (3D):
+the floor/ceil of the z range of *both* SMLDs, padded by one bin on each side. Rounding
+smld1's range alone collapsed a stack thinner than ~1 μm to a zero-depth histogram (FFTW
+plan error), and the padding keeps localizations on the lower bound, which `histimage3D`'s
+1-based binning drops.
 """
 function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbinsize) where {T}
     cam = smld1.camera
-    n_dims == 2 && return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
-                            cam.pixel_edges_y[1], cam.pixel_edges_y[end]]
+    function span(lo, hi, vals)
+        w = hi - lo
+        vmin = min(minimum(vals(smld1)), minimum(vals(smld2)))
+        vmax = max(maximum(vals(smld1)), maximum(vals(smld2)))
+        lo2 = vmin < lo ? max(vmin - histbinsize, lo - w) : lo
+        hi2 = vmax > hi ? min(vmax + histbinsize, hi + w) : hi
+        return lo2, hi2
+    end
+    (x0, x1) = span(cam.pixel_edges_x[1], cam.pixel_edges_x[end], s -> (e.x for e in s.emitters))
+    (y0, y1) = span(cam.pixel_edges_y[1], cam.pixel_edges_y[end], s -> (e.y for e in s.emitters))
+    n_dims == 2 && return T[x0, x1, y0, y1]
     zmin = floor(min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters)))
     zmax = ceil(max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters)))
-    return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
-             cam.pixel_edges_y[1], cam.pixel_edges_y[end],
-             zmin - histbinsize, zmax + histbinsize]
+    return T[x0, x1, y0, y1, zmin - histbinsize, zmax + histbinsize]
 end
 
 """
@@ -512,6 +524,121 @@ function findshift(smld1::T, smld2::T;
     # Return the shift.
     return shift
 end
+
+"""
+    _resolve_shift(ref, sd, coarse; window, max_locs = 20_000, max_pairs = 64) -> Vector{Float64}
+
+The shift of `sd` relative to `ref` near the cross-correlation shift `coarse`, resolved below
+the histogram bin. Every localization of `sd`, less `coarse`, is paired with every
+localization of `ref` whose displacement from it lies within `window` in each coordinate.
+A pair counts with the inverse local densities of both localizations as weight
+(`_occupancy_weights`: a site localized many times counts once, so a bright spot does not
+dominate) and with its own precision, `σ_i² + σ_j²` per coordinate. The shift is the mode of
+the weighted displacements: located on a grid of `window / 15` (a weighted histogram smoothed
+at the median pair precision) and refined by the fixed-point (mean shift) iteration on
+`Σ_p w_p exp(-½ Σ_k (d_pk - δ_k)² / v_pk)`, the Gaussian cross-correlation of the two sets of
+localizations at their precision. The histogram bins quantize the coarse shift: a 20 nm shift
+between localizations of 2 nm precision, inside 50 nm bins, measured 0.
+
+Pairing each localization with only its nearest partners biased the mode toward `coarse`, so
+all partners in the window count. To bound the work, a set larger than `max_locs` is thinned
+to every m-th localization (emitter order, which is by frame, not by position), and where more
+than `max_pairs` partners lie in one localization's window every m-th is kept with its weight
+scaled by m. Returns `coarse` where no pair lies in the window.
+"""
+function _resolve_shift(ref::SMLD, sd::SMLD, coarse::AbstractVector; window::Real,
+                        max_locs::Int = 20_000, max_pairs::Int = 64)
+    n_dims = nDims(sd)
+    c = Float64[Float64(coarse[d]) for d in 1:n_dims]
+    (isempty(ref.emitters) || isempty(sd.emitters)) && return c
+    thin(s) = length(s.emitters) <= max_locs ? s :
+        typeof(s)(s.emitters[1:cld(length(s.emitters), max_locs):end], s.camera, s.n_frames, s.n_datasets, s.metadata)
+    r_sd = thin(ref); s_sd = thin(sd)
+    pos(s) = n_dims == 2 ? permutedims([Float64[e.x for e in s.emitters] Float64[e.y for e in s.emitters]]) :
+        permutedims([Float64[e.x for e in s.emitters] Float64[e.y for e in s.emitters] Float64[e.z for e in s.emitters]])
+    var(s) = n_dims == 2 ? permutedims([Float64[e.σ_x^2 for e in s.emitters] Float64[e.σ_y^2 for e in s.emitters]]) :
+        permutedims([Float64[e.σ_x^2 for e in s.emitters] Float64[e.σ_y^2 for e in s.emitters] Float64[e.σ_z^2 for e in s.emitters]])
+    A = pos(r_sd); VA = var(r_sd)
+    B = pos(s_sd); VB = var(s_sd)
+    w_ref = _occupancy_weights(r_sd); w_sd = _occupancy_weights(s_sd)
+    tree = KDTree(A; leafsize = 10)
+    dcol = Float64[]; vcol = Float64[]; W = Float64[]   # pair displacements and variances, column-major n_dims per pair
+    q = zeros(n_dims)
+    for i in axes(B, 2)
+        q .= view(B, :, i) .- c
+        idx = inrange(tree, q, window * sqrt(n_dims))
+        isempty(idx) && continue
+        stride = cld(length(idx), max_pairs)
+        for j in idx[1:stride:end]
+            all(abs(q[m] - A[m, j]) <= window for m in 1:n_dims) || continue
+            for m in 1:n_dims
+                push!(dcol, q[m] - A[m, j])
+                push!(vcol, max(VB[m, i] + VA[m, j], 1e-12))
+            end
+            push!(W, stride * w_sd[i] * w_ref[j])
+        end
+    end
+    isempty(W) && return c
+    D = reshape(dcol, n_dims, :); V = reshape(vcol, n_dims, :)
+    # the grid mode of the weighted displacements, smoothed at the median pair precision
+    nh = 15
+    h = window / nh
+    ng = 2nh + 1
+    H = zeros(ntuple(_ -> ng, n_dims))
+    for p in axes(D, 2)
+        H[CartesianIndex(ntuple(m -> clamp(round(Int, D[m, p] / h) + nh + 1, 1, ng), n_dims))] += W[p]
+    end
+    s = max(sqrt(median(view(V, 1, :))), h) / h   # smoothing width, in grid steps
+    r = ceil(Int, 3s)
+    kern = [exp(-0.5 * (t / s)^2) for t in -r:r]
+    for m in 1:n_dims   # separable Gaussian smoothing, edges clipped
+        H2 = zeros(size(H))
+        for I in CartesianIndices(H), t in -r:r
+            J = I[m] + t
+            1 <= J <= ng || continue
+            H2[I] += kern[t + r + 1] * H[CartesianIndex(ntuple(n -> n == m ? J : I[n], n_dims))]
+        end
+        H = H2
+    end
+    I0 = argmax(H)
+    δ0 = Float64[(I0[m] - nh - 1) * h for m in 1:n_dims]
+    δ = copy(δ0)
+    # fixed-point (mean shift) iteration on the Gaussian cross-correlation from the grid mode
+    num = zeros(n_dims); den = zeros(n_dims)
+    for _ in 1:100
+        fill!(num, 0.0); fill!(den, 0.0)
+        for p in axes(D, 2)
+            e = 0.0
+            for m in 1:n_dims
+                e += (D[m, p] - δ[m])^2 / V[m, p]
+            end
+            g = W[p] * exp(-0.5 * e)
+            for m in 1:n_dims
+                num[m] += g * D[m, p] / V[m, p]
+                den[m] += g / V[m, p]
+            end
+        end
+        all(den .> 0) || break
+        δnew = num ./ den
+        done = maximum(abs.(δnew .- δ)) < 1e-6
+        δ = δnew
+        done && break
+    end
+    all(abs.(δ) .<= window) || (δ = δ0)
+    return c .+ δ
+end
+
+"""
+    _cc_shift(ref, sd; histbinsize) -> Vector{Float64}
+
+The capped cross-correlation shift of `sd` relative to `ref` (`findshift` with
+`maxcount = _CC_MAXCOUNT`), resolved below the histogram bin within 1.5 bins of its peak
+(`_resolve_shift`). The alignment decisions use it; the chance controls (`_chance_occupancy`)
+and the stage-move diagnostic keep the bin-level shift.
+"""
+_cc_shift(ref::SMLD, sd::SMLD; histbinsize::Real) =
+    _resolve_shift(ref, sd, findshift(ref, sd; histbinsize = histbinsize, maxcount = _CC_MAXCOUNT);
+                   window = 1.5 * histbinsize)
 
 """
     _ccorr_or_stop(args...; kw...)
