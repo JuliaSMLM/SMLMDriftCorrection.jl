@@ -432,7 +432,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
         if _cc_too_far(cc_shift)
             dropped[nn] = Float64.(cc_shift[1:n_dims])
         else
-            _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree_ref, n_dims)
+            _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree_ref, n_dims; ref = smld_ref)
         end
     end
 
@@ -477,7 +477,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
             dropped[nn] = Float64.(cc_shift[1:n_dims])
         else
             _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n,
-                                       _coord_tree(smld_merged, n_dims), n_dims)
+                                       _coord_tree(smld_merged, n_dims), n_dims; ref = smld_merged)
         end
     end
 
@@ -520,7 +520,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
                     if _cc_too_far(cc_shift)
                         dropped[nn] = Float64.(cc_shift[1:n_dims])
                     else
-                        _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree_ref, n_dims)
+                        _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree_ref, n_dims; ref = smld_ref)
                     end
                     if verbose > 0
                         new_mag = sqrt(sum(model.inter[nn].dm.^2)) * 1000
@@ -584,7 +584,7 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
         # CC-seeded inter shifts: measure each chunk boundary by cross-correlation
         # (endpoint-chaining kept only as a per-boundary fallback), then entropy-refine
         # and normalize so drift at (DS1, frame1)=0. See _ccseed_inter_continuous!.
-        _ccseed_inter_continuous!(model, smld; verbose=verbose)
+        unanchored = _ccseed_inter_continuous!(model, smld; verbose=verbose)
         reg_lambda = _estimate_continuous_lambda(model, verbose)
         warmstart_values = [copy(model.inter[nn].dm) for nn in 1:smld.n_datasets]
         precomputed = correctdrift(smld, model)
@@ -602,6 +602,8 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
                 cc_init = false)
         end
         _keep_seed_if_refine_loses_overlap!(model, smld, warmstart_values; verbose = verbose)
+        # a chunk no measurement ties to chunk 1 is placed between the chunks that are
+        _interpolate_unanchored!(model, smld, unanchored)
         _normalize_continuous!(model)
     end
 
@@ -702,6 +704,9 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
     # and maxn.
     prev_entropy = _compute_entropy(correctdrift(smld, model), maxn)
     isempty(history) && push!(history, prev_entropy)
+    # continuous chunks no measurement ties to chunk 1 are placed between the chunks that are,
+    # after every pass (`_interpolate_unanchored!`)
+    unanchored = dataset_mode == :continuous ? _unanchored_chunks(model, smld) : Int[]
 
     for iter = 1:max_iterations
         iteration += 1
@@ -879,6 +884,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
                     cc_init = false)
             end
             _keep_seed_if_refine_loses_overlap!(model, smld, warmstart_values; verbose = verbose)
+            _interpolate_unanchored!(model, smld, unanchored)
             _normalize_continuous!(model)
         end
 
@@ -1114,10 +1120,21 @@ incumbent `inter` has a strictly larger occupancy (`_occupancy` of the localizat
 `_CC_VERIFY_RADIUS` of a reference localization in `tree`). Ties go to the CC: with the
 CC computed on capped histograms, a tie (typically both zero, when a correct but
 bin-quantized CC lands just past the radius on sparse precise data) carries no
-evidence for the incumbent. Returns whether `cand` was accepted.
+evidence for the incumbent. Where the two lie within `_CC_VERIFY_RADIUS` of each other and
+the reference localizations `ref` (those of `tree`) are given, occupancy cannot tell them
+apart and the incumbent is kept only where it overlaps significantly more precisely
+(`_soft_leads`): with sites flagged whole (`_overlap_inliers`), a hairline occupancy lead
+kept a dataset of a randomized scenario at its starting zero, 10 nm from a CC within 0.5 nm
+of the truth. Returns whether `cand` was accepted.
 """
-function _accept_if_better_overlap!(inter::Vector{Float64}, cand, sd::SMLD, tree, n_dims::Int)
+function _accept_if_better_overlap!(inter::Vector{Float64}, cand, sd::SMLD, tree, n_dims::Int;
+                                    ref::Union{Nothing,SMLD} = nothing)
     c = Float64.(cand[1:n_dims])
+    if ref !== nothing && norm(c .- inter) <= _CC_VERIFY_RADIUS
+        _soft_leads(sd, inter, c, ref, tree, n_dims) && return false
+        inter .= c
+        return true
+    end
     in_cand = _overlap_inliers(sd, c, tree, _CC_VERIFY_RADIUS, n_dims)
     in_inc  = _overlap_inliers(sd, inter, tree, _CC_VERIFY_RADIUS, n_dims)
     w = _occupancy_weights(sd, _disagreeing(in_cand, in_inc))
@@ -1272,7 +1289,7 @@ function _cc_primary_inter!(model::LegendrePolynomial, smld::SMLD, maxn::Int;
                     dropped[d] = Float64.(cc[1:n_dims])
                     continue
                 end
-                _accept_if_better_overlap!(model.inter[d].dm, cc, sd, tree1, n_dims)
+                _accept_if_better_overlap!(model.inter[d].dm, cc, sd, tree1, n_dims; ref = ds1)
             end
         end
     end
@@ -1393,11 +1410,11 @@ a degree-d polynomial extrapolates poorly at t=±1.
 function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbose::Int=0)
     n_dims = nDims(smld)
     n_datasets = smld.n_datasets
-    n_datasets < 2 && return
+    n_datasets < 2 && return Int[]
     model.inter[1].dm .= 0.0
 
     # intra-corrected chunks in their own coordinates (copies), and placed by a shift
-    chunks = [_intra_only_dataset(smld, model, d) for d in 1:n_datasets]
+    chunks = [_intra_only_corrected(smld, model, d) for d in 1:n_datasets]
     function placed_copy(d)
         sd = deepcopy(chunks[d])
         for e in sd.emitters
@@ -1475,7 +1492,7 @@ function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbos
     end
 
     first_ne = findfirst(c -> !isempty(c.emitters), chunks)
-    first_ne === nothing && return
+    first_ne === nothing && return Int[]
     # chunks before the first with localizations have none: chain their placements
     for nn in 2:first_ne
         ep = endpoint_drift(model.intra[nn-1]) .- startpoint_drift(model.intra[nn])
@@ -1587,13 +1604,13 @@ function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbos
     if !isempty(unanchored)
         far = intersect(refused_far, unanchored)
         @warn("SMLMDriftCorrection: continuous mode could not tie the placement of chunk(s) $(unanchored): " *
-              "no placement overlaps the chunks tied to chunk 1 beyond chance, so each is placed by the drift " *
-              "polynomials' endpoint prediction, or by a cross-correlation that agrees with it, or relative to " *
-              "such a chunk. Longer chunks share more." *
+              "no placement overlaps the chunks tied to chunk 1 beyond chance. A chunk between two tied chunks is " *
+              "placed by interpolating their drift, one after the last tied chunk by holding its drift. Where the " *
+              "data is sparse, longer chunks share more sites." *
               (isempty(far) ? "" : " For chunk(s) $(far) a cross-correlation shift over 5 μm that overlaps " *
                                    "beyond chance was refused: did the stage move?"))
     end
-    return
+    return unanchored
 end
 
 """
@@ -1607,35 +1624,36 @@ _beats_chance(occ, chance) = occ - chance > _TIE_Z * sqrt(chance + 1)
 Occupancy (`_occupancy` with weights `w`) that `cur` reaches by chance at the best capped
 cross-correlation shift against `ref`. The cross-correlation picks the best of many shifts,
 so its overlap exceeds that at a fixed shift even where nothing is shared. The shift and
-overlap are taken against copies of `ref` whose structure is destroyed and whose density and
+overlap are taken against a copy of `ref` whose structure is destroyed and whose density and
 multiplicity are kept: the localizations of each `_OCC_SEP` cell (a site) move together by a
 step of 0.3 to 1 μm in a direction of their own (in x and y), drawn by a fixed hash of the
-cell, so the result is reproducible. The median over three such copies is returned. A
-reflection of `ref` as the control (0.2.11 development) matched a sample symmetric under it
-(40 sites and their point reflections: a fully supported 400 nm shift was refused) and any
-lattice (a grid of sites 60 nm apart between chunks stayed at 0).
+cell so the result is reproducible, and wrap around inside the camera field (which keeps the
+histogram field, and the FFT, the size of the measurement's). A reflection of `ref` as the
+control (0.2.11 development) matched a sample symmetric under it (40 sites and their point
+reflections: a fully supported 400 nm shift was refused) and any lattice (a grid of sites 60 nm
+apart between chunks stayed at 0).
 """
 function _chance_occupancy(cur::SMLD, ref::SMLD, w::Vector{Float64}, n_dims::Int)
+    x0, x1 = first(ref.camera.pixel_edges_x), last(ref.camera.pixel_edges_x)
+    y0, y1 = first(ref.camera.pixel_edges_y), last(ref.camera.pixel_edges_y)
+    wrap(v, lo, hi) = lo <= v <= hi ? v : lo + mod(v - lo, hi - lo)
     cell(e) = (floor(Int, e.x / _OCC_SEP), floor(Int, e.y / _OCC_SEP),
                n_dims == 3 ? floor(Int, e.z / _OCC_SEP) : 0)
-    occ = map(1:3) do k
-        scr = deepcopy(ref)
-        for e in scr.emitters
-            h = _splitmix(UInt64(k))
-            for c in cell(e)
-                h = _splitmix(h ⊻ reinterpret(UInt64, Int64(c)))
-            end
-            r = 0.3 + 0.7 * _unit(h)
-            θ = 2π * _unit(_splitmix(h))
-            e.x += r * cos(θ)
-            e.y += r * sin(θ)
+    scr = deepcopy(ref)
+    for e in scr.emitters
+        h = _splitmix(UInt64(1))
+        for c in cell(e)
+            h = _splitmix(h ⊻ reinterpret(UInt64, Int64(c)))
         end
-        cc0 = findshift(scr, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
-        in0 = _overlap_inliers(cur, Float64[Float64(cc0[d]) for d in 1:n_dims],
-                               _coord_tree(scr, n_dims), _CC_VERIFY_RADIUS, n_dims)
-        _occupancy(w, in0)
+        r = 0.3 + 0.7 * _unit(h)
+        θ = 2π * _unit(_splitmix(h))
+        e.x = wrap(e.x + r * cos(θ), x0, x1)
+        e.y = wrap(e.y + r * sin(θ), y0, y1)
     end
-    return sort(collect(occ))[2]
+    cc0 = findshift(scr, cur; histbinsize=0.02, maxcount=_CC_MAXCOUNT)
+    in0 = _overlap_inliers(cur, Float64[Float64(cc0[d]) for d in 1:n_dims],
+                           _coord_tree(scr, n_dims), _CC_VERIFY_RADIUS, n_dims)
+    return _occupancy(w, in0)
 end
 
 "SplitMix64 step: a fixed integer hash (deterministic across Julia versions)."
@@ -1648,21 +1666,6 @@ end
 
 "A hash mapped to [0, 1)."
 _unit(h::UInt64) = (h >> 11) * 2.0^-53
-
-"""
-Chunk `d` of `smld` with its intra polynomial removed and no inter shift applied (a copy:
-`filter_by_dataset` shares the emitters).
-"""
-function _intra_only_dataset(smld::SMLD, model::LegendrePolynomial, d::Int)
-    sd = deepcopy(filter_by_dataset(smld, d))
-    n_dims = nDims(smld)
-    for e in sd.emitters
-        e.x = correctdrift(e.x, e.frame, model.intra[d].dm[1])
-        e.y = correctdrift(e.y, e.frame, model.intra[d].dm[2])
-        n_dims == 3 && (e.z = correctdrift(e.z, e.frame, model.intra[d].dm[3]))
-    end
-    return sd
-end
 
 """
 After the continuous entropy refine, chunk by chunk in order: where the shift the refine started
@@ -1683,7 +1686,7 @@ function _keep_seed_if_refine_loses_overlap!(model::LegendrePolynomial, smld::SM
     n_dims = nDims(smld)
     earlier = similar(smld.emitters, 0)   # the earlier chunks' localizations, as placed
     for nn in 1:smld.n_datasets
-        cur = _intra_only_dataset(smld, model, nn)
+        cur = _intra_only_corrected(smld, model, nn)
         isempty(cur.emitters) && continue
         if !isempty(earlier) && model.inter[nn].dm != seeds[nn]
             ref = typeof(smld)(earlier, smld.camera, smld.n_frames, 1, copy(smld.metadata))
@@ -1706,6 +1709,109 @@ function _keep_seed_if_refine_loses_overlap!(model::LegendrePolynomial, smld::SM
             e.x -= model.inter[nn].dm[1]; e.y -= model.inter[nn].dm[2]
             n_dims == 3 && (e.z -= model.inter[nn].dm[3])
             push!(earlier, e)
+        end
+    end
+    return model
+end
+
+"""
+    _unanchored_chunks(model, smld) -> Vector{Int}
+
+Continuous chunks with localizations whose placement, as the model holds it, no overlap ties
+to the first chunk with localizations: starting from that chunk, a chunk is tied where its
+occupancy against the chunks tied so far (as placed) beats chance (`_beats_chance`,
+`_chance_occupancy`), repeated until none is added. `_ccseed_inter_continuous!` finds the same
+chunks while it places them; this recomputes them for a model it did not seed (the `:iterative`
+loop, a continuation).
+"""
+function _unanchored_chunks(model::LegendrePolynomial, smld::SMLD)
+    n_dims = nDims(smld)
+    chunks = [_intra_only_corrected(smld, model, d) for d in 1:smld.n_datasets]
+    has = [!isempty(c.emitters) for c in chunks]
+    first_ne = findfirst(has)
+    first_ne === nothing && return Int[]
+    placed_copy(d) = [begin
+            ec = deepcopy(e)
+            ec.x -= model.inter[d].dm[1]; ec.y -= model.inter[d].dm[2]
+            n_dims == 3 && (ec.z -= model.inter[d].dm[3])
+            ec
+        end for e in chunks[d].emitters]
+    anchored = falses(smld.n_datasets); anchored[first_ne] = true
+    placed = placed_copy(first_ne)
+    changed = true
+    while changed
+        changed = false
+        for d in 1:smld.n_datasets
+            (anchored[d] || !has[d]) && continue
+            ref = typeof(smld)(placed, smld.camera, smld.n_frames, 1, copy(smld.metadata))
+            w = _occupancy_weights(chunks[d])
+            occ = _occupancy(w, _overlap_inliers(chunks[d], model.inter[d].dm, _coord_tree(ref, n_dims),
+                                                 _CC_VERIFY_RADIUS, n_dims))
+            if _beats_chance(occ, _chance_occupancy(chunks[d], ref, w, n_dims))
+                anchored[d] = true; changed = true
+                append!(placed, placed_copy(d))
+            end
+        end
+    end
+    return [d for d in 1:smld.n_datasets if has[d] && !anchored[d]]
+end
+
+"""
+    _interpolate_unanchored!(model, smld, unanchored) -> model
+
+Place each chunk in `unanchored` (chunks with localizations that no measurement ties to the
+first chunk) by the drift of the tied chunks around it: between two tied chunks, the total drift
+(inter shift plus polynomial) runs linearly in time from the drift at the last frame of the
+nearest tied chunk before to the drift at the first frame of the nearest tied chunk after; after
+the last tied chunk, it holds that chunk's drift at its last frame. The chunk's polynomial
+becomes that line (its higher coefficients zero; with degree 0, the drift at the mean frame of
+its localizations). Time is the acquisition's frame: chunk `d` starts after the frames of chunks
+1 to d-1.
+
+Such a chunk shares no more sites with the others than chance, and its own polynomial is fitted
+to few localizations, often in a short part of its frames: on simulated sparse data with a middle
+chunk observed in 200 of its 2000 frames, its polynomial spanned 200-500 nm across those frames
+and its placement extrapolated from it left it 1-24 μm off; interpolated, 2-15 nm (a nearly dark
+chunk among dense ones: 235-248 nm, interpolated 2-3 nm). After the last tied chunk nothing in
+the data bounds the drift; holding it is the least the data supports.
+"""
+function _interpolate_unanchored!(model::LegendrePolynomial, smld::SMLD, unanchored::Vector{Int})
+    isempty(unanchored) && return model
+    n_dims = model.intra[1].ndims
+    N = model.ndatasets
+    has = falses(N)
+    for e in smld.emitters
+        1 <= e.dataset <= N && (has[e.dataset] = true)
+    end
+    tied(d) = has[d] && !(d in unanchored)
+    counts = [_frame_count(model.intra[d]) for d in 1:N]
+    start = cumsum([0; counts[1:end-1]])          # frames before chunk d
+    for c in unanchored
+        p = findlast(d -> tied(d), 1:(c - 1))
+        p === nothing && continue
+        q = findfirst(d -> tied(d), (c + 1):N)
+        g0 = start[p] + counts[p]; D0 = drift_at_frame(model, p, counts[p])
+        if q === nothing
+            slope = zeros(n_dims)                       # hold the last tied chunk's drift
+        else
+            q += c
+            g1 = start[q] + 1; D1 = drift_at_frame(model, q, 1)
+            slope = (D1 .- D0) ./ (g1 - g0)             # per frame
+        end
+        F = counts[c]
+        deg = model.intra[c].dm[1].degree
+        if deg == 0
+            fr = [e.frame for e in smld.emitters if e.dataset == c]
+            gm = start[c] + sum(fr) / length(fr)
+            model.inter[c].dm .= D0 .+ slope .* (gm - g0)
+        else
+            gmid = start[c] + (F + 1) / 2
+            model.inter[c].dm .= D0 .+ slope .* (gmid - g0)
+            for k in 1:n_dims
+                coef = zeros(deg)
+                coef[1] = slope[k] * (F - 1) / 2         # P1(t) = t, t = 2(f - 1)/(F - 1) - 1
+                model.intra[c].dm[k].coefficients = coef
+            end
         end
     end
     return model

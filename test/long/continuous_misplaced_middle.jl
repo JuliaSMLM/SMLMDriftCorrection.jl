@@ -1,9 +1,11 @@
 # Continuous mode, sparse data, three 2000-frame chunks with the middle one observed only in
 # frames 2900-3100 (Codex review round 6). The middle chunk shares no more sites with the others
-# than chance, so its placement is extrapolated and a warning names it; the last chunk, fully
+# than chance, so a warning names it and it is placed by interpolation; the last chunk, fully
 # observed, shares its sites with chunk 1 and must be placed against it. Before 0.2.11 it
 # followed the misplaced middle chunk: 0.4-4.2 μm off on these seeds (7.6 μm in the review),
-# against 1-12 nm now.
+# against 1-12 nm now. The middle chunk is placed by interpolating the drift between chunks 1
+# and 3 (Claude review round 7: extrapolated from its own polynomial it was 1-24 μm off; now
+# 2-14 nm on seeds 201-205).
 using Test, SMLMDriftCorrection, SMLMSim, Random
 
 const DC = SMLMDriftCorrection
@@ -35,5 +37,7 @@ end
         avg(v) = sum(v) / length(v)
         off(k) = 1000 * hypot(avg(dx[chunk .== k]) - avg(dx[chunk .== 1]), avg(dy[chunk .== k]) - avg(dy[chunk .== 1]))
         @test off(3) < 30
+        # the middle chunk itself, placed between chunks 1 and 3 (before: 1-24 μm off)
+        @test off(2) < 30
     end
 end

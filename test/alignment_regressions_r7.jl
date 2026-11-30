@@ -123,3 +123,82 @@ end
     @test occ([0.0, 0.0]) ≈ 20 atol = 0.01
     @test occ([3.0, 0.0]) ≈ 8 atol = 0.01
 end
+
+@testset "Continuous: a chunk no measurement places is interpolated between its neighbors" begin
+    # Claude review round 7: a chunk sharing no more sites than chance kept the placement its own
+    # polynomial extrapolated (fitted to few localizations), microns off on sparse data. Three
+    # chunks of 100 frames: drift 0.1 μm at chunk 1's last frame, 0.3 μm at chunk 3's first.
+    s = smld_of([em(1.0, 1.0, 50, d) for d in 1:3], 100, 3)
+    m = DC.LegendrePolynomial(s; degree = 2)
+    m.intra[1].dm[1].coefficients .= [0.1, 0.0]           # x drift +0.1 at frame 100
+    m.inter[3].dm .= [0.3, 0.0]
+    m.intra[2].dm[1].coefficients .= [2.0, -1.5]          # a polynomial fitted to nothing
+    m.inter[2].dm .= [5.0, 0.0]
+    DC._interpolate_unanchored!(m, s, [2])
+    for f in (1, 50, 100)
+        @test DC.drift_at_frame(m, 2, f)[1] ≈ 0.1 + 0.2 * f / 101 atol = 1e-12
+    end
+    @test m.intra[2].dm[1].coefficients[2] == 0.0
+    # after the last tied chunk, its drift is held
+    m.inter[3].dm .= [5.0, 0.0]
+    m.intra[3].dm[1].coefficients .= [2.0, -1.5]
+    DC._interpolate_unanchored!(m, s, [3])
+    @test all(DC.drift_at_frame(m, 3, f)[1] ≈ DC.drift_at_frame(m, 2, 100)[1] for f in (1, 50, 100))
+end
+
+@testset "Continuous: the refine's penalty itself keeps the measured shift" begin
+    # The case of "the refine's penalty keeps a correct boundary measurement", with the refine
+    # checked before the guard after it (which alone also restores 60 nm): with the penalty at
+    # λ/(2N) the refine moved to 89-102 nm.
+    rng = MersenneTwister(103)
+    A = [(0.5 + 11rand(rng), 0.4 + 4rand(rng)) for _ in 1:200]
+    B = [(0.5 + 11rand(rng), 6.3 + 4rand(rng)) for _ in 1:80]
+    e = [[em(x + (d - 1) * 0.06, y, 1, d; σ = 0.04) for d in 1:2 for (x, y) in A for _ in 1:4];
+         [em(x + (d - 1) * 0.10, y, 1, d; σ = 0.02) for d in 1:2 for (x, y) in B for _ in 1:64]]
+    s = smld_of(e, 100, 2)
+    m = DC.LegendrePolynomial(s; degree = 0)
+    DC._ccseed_inter_continuous!(m, s)
+    seed = copy(m.inter[2].dm)
+    @test 1000 * (seed[1] - m.inter[1].dm[1]) ≈ 60 atol = 3
+    λ = DC._estimate_continuous_lambda(m, 0)
+    DC.findinter!(m, s, 2, [1], 100; precomputed_corrected = DC.correctdrift(s, m),
+                  regularization_target = seed, regularization_lambda = λ, cc_init = false)
+    @test 1000 * (m.inter[2].dm[1] - m.inter[1].dm[1]) ≈ 60 atol = 3
+end
+
+@testset "The drift-independent part of the reported entropy" begin
+    # ub_entropy less _entropy_constant (mean component entropy + log(N/(k+1))) is the neighbor
+    # term, between 0 (all k neighbors coincide) and log(k+1) (none overlaps)
+    rng = MersenneTwister(9)
+    k = 5
+    far = smld_of([em(1.0 + 0.5i, 1.0, 1, 1) for i in 1:12], 1, 1)
+    same = smld_of([em(1.0, 1.0, 1, 1) for _ in 1:12], 1, 1)
+    ub(sd) = DC._compute_entropy(sd, k)
+    @test ub(far) - DC._entropy_constant(far, k) ≈ log(k + 1) atol = 1e-9
+    @test ub(same) - DC._entropy_constant(same, k) ≈ 0 atol = 1e-9
+end
+
+@testset "A continued :fft result counts its own history" begin
+    rng = MersenneTwister(10)
+    S = separated(rng, 60, 0.3)
+    s = smld_of([em(x + 0.005randn(rng) + (d - 1) * 0.03, y + 0.005randn(rng), r, d) for d in 1:2 for (x, y) in S for r in 1:3], 3, 2)
+    (_, f) = driftcorrect(s; quality = :fft, degree = 0)
+    (_, c) = driftcorrect(s, f; max_iterations = 2)
+    @test c.iterations == length(c.history)
+end
+
+@testset "Overlap guard: a candidate within the radius is judged on precision" begin
+    # Two shifts 10 nm apart match the same sites within the 30 nm radius; with sites flagged
+    # whole, a hairline occupancy lead kept a dataset of a randomized scenario at its starting
+    # zero, 10 nm from a CC within 0.5 nm of the truth (:fft).
+    rng = MersenneTwister(11)
+    S = separated(rng, 80, 0.3)
+    ref = smld_of([em(x + 0.003randn(rng), y + 0.003randn(rng), 1, 1; σ = 0.003) for (x, y) in S for _ in 1:3], 1, 1)
+    sd = smld_of([em(x + 0.010 + 0.003randn(rng), y + 0.003randn(rng), 1, 1; σ = 0.003) for (x, y) in S for _ in 1:3], 1, 1)
+    tree = DC._coord_tree(ref, 2)
+    inter = [0.0, 0.0]
+    @test DC._accept_if_better_overlap!(inter, [0.010, 0.0], sd, tree, 2; ref)
+    @test inter == [0.010, 0.0]
+    @test !DC._accept_if_better_overlap!(inter, [0.0, 0.0], sd, tree, 2; ref)
+    @test inter == [0.010, 0.0]
+end

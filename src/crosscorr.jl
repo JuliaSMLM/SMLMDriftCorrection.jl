@@ -411,12 +411,16 @@ function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbi
         hi2 = vmax > hi ? min(vmax + histbinsize, hi + w) : hi
         return lo2, hi2
     end
-    (x0, x1) = span(cam.pixel_edges_x[1], cam.pixel_edges_x[end], s -> (e.x for e in s.emitters))
-    (y0, y1) = span(cam.pixel_edges_y[1], cam.pixel_edges_y[end], s -> (e.y for e in s.emitters))
+    # the number of bins rounded up to a product of 2, 3 and 5, which the FFT handles fast (an
+    # extended field of 421 bins, a prime, made a 3D run several times slower)
+    smooth(lo, hi) = (lo, lo + nextprod([2, 3, 5], ceil(Int, (hi - lo) / histbinsize - 1e-9)) * histbinsize)
+    (x0, x1) = smooth(span(cam.pixel_edges_x[1], cam.pixel_edges_x[end], s -> (e.x for e in s.emitters))...)
+    (y0, y1) = smooth(span(cam.pixel_edges_y[1], cam.pixel_edges_y[end], s -> (e.y for e in s.emitters))...)
     n_dims == 2 && return T[x0, x1, y0, y1]
     zmin = floor(min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters)))
     zmax = ceil(max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters)))
-    return T[x0, x1, y0, y1, zmin - histbinsize, zmax + histbinsize]
+    (z0, z1) = smooth(zmin - histbinsize, zmax + histbinsize)
+    return T[x0, x1, y0, y1, z0, z1]
 end
 
 """
