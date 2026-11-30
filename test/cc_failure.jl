@@ -265,17 +265,25 @@ end
     end
 end
 
-# auto_roi can keep no localization of a dataset that has some; that dataset then keeps a model
-# none of its localizations fit, so it must not pass in silence.
-@testset "auto_roi warns about a dataset it leaves out" begin
+# auto_roi applies each dataset's polynomial to all its localizations, so its region must hold
+# localizations of every dataset wherever in time it has any; otherwise the fit uses all of them.
+# Before 0.2.11 a dataset with none in the region kept its starting model (with a warning), and
+# one the region saw only in part of its frames was corrected by an extrapolated polynomial.
+@testset "auto_roi fits all localizations when its region leaves a dataset's frames out" begin
     near = jitter_fixture(points, [(0.0, 0.0)])
     far = jitter_fixture(points, [(2.5, 2.5)])
     em = vcat(near.emitters, [Emitter2DFit{Float64}(e.x, e.y, e.photons, e.bg, e.σ_x, e.σ_y, e.σ_photons, e.σ_bg;
         σ_xy = 0.0, frame = e.frame, dataset = 2) for e in far.emitters])
     s = BasicSMLD(em, IdealCamera(1:40, 1:40, 0.1), near.n_frames, 2, Dict{String,Any}())
-    @test_logs (:warn, r"auto_roi kept no localizations of dataset") match_mode = :any driftcorrect(s;
-        auto_roi = true, degree = 0, maxn = 3)
-    @test DC._warn_datasets_outside_roi(s, s) == Int[]
+    (_, info) = driftcorrect(s; auto_roi = true, degree = 0, maxn = 3)
+    @test info.roi_indices === nothing
+
+    counts = fill(s.n_frames, 2)
+    sub(f) = BasicSMLD(filter(f, s.emitters), s.camera, s.n_frames, 2, Dict{String,Any}())
+    @test DC._roi_frame_gaps(s, s, counts) == Int[]
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 1), counts) == [2]
+    # dataset 1 seen only in the first half of its frames, dataset 2 throughout
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 2 || 2e.frame <= s.n_frames), counts) == [1]
 end
 
 @testset "A refused camera field throws without an error record" begin

@@ -42,4 +42,33 @@ const DC = SMLMDriftCorrection
     tc = drift_trajectory(m; cumulative = true)
     @test [tc.x[334], tc.y[334]] ≈ [tc.x[333], tc.y[333]]
     @test [tc.x[667], tc.y[667]] ≈ [tc.x[666], tc.y[666]]
+    # a frame range is clipped to each chunk's own frames
+    @test drift_trajectory(m; frames = 331:335).frames == [331:333; 664:666; 997:1001]
+
+    # Continuation keeps the model's own frame counts: its coefficients are defined on them. A
+    # model from before 0.2.11 has the longest chunk's count on every chunk; resetting the counts
+    # moved its correction before any fit.
+    old = deepcopy(info)
+    DC._set_frame_counts!(old.model, fill(335, 3))
+    (_, i0) = driftcorrect(smld, old; max_iterations = 0)
+    @test [DC._frame_count(i0.model.intra[n]) for n in 1:3] == fill(335, 3)
+    @test i0.model.intra[1].dm[1].coefficients == old.model.intra[1].dm[1].coefficients
+
+    # A warm start takes the input's frame counts. This model seeding three registered datasets
+    # of 335 frames threw a DomainError at frame 334 of the first.
+    s3 = DC.chunk_smld(smld; n_chunks = 3).smld
+    for e in s3.emitters
+        e.dataset < 3 && (e.frame += 2)
+    end
+    (_, iw) = driftcorrect(s3; warm_start = m, quality = :fft)
+    @test [DC._frame_count(iw.model.intra[n]) for n in 1:3] == fill(335, 3)
+    # the README's workflow: a model from a shorter acquisition seeds a longer one (it threw a
+    # DomainError past frame 500), and the result can be continued
+    short = BasicSMLD(filter(e -> e.frame <= 500, smld.emitters), smld.camera, 500, 1, Dict{String,Any}())
+    (_, is) = driftcorrect(short)
+    (_, il) = driftcorrect(smld; warm_start = is.model)
+    @test DC._frame_count(il.model.intra[1]) == 1001 && il.model.n_frames == 1001
+    @test driftcorrect(smld, il; max_iterations = 1)[2] isa DriftInfo
+    # a warm start must match the input's datasets and dimensions
+    @test_throws ArgumentError driftcorrect(smld; warm_start = m)
 end
