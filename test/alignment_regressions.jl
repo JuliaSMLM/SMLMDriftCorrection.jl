@@ -35,6 +35,51 @@ end
     @test m.inter[2].dm == [0.0605, 0.0]
 end
 
+@testset "Continuous: a chunk is placed against chunk 1 past a misplaced chunk" begin
+    # Codex review round 6: a middle chunk seen in a few of its frames was placed microns off by
+    # its extrapolated polynomial, and the next chunk, which shares its sites with chunk 1,
+    # followed it: the cross-correlation against chunk 1 was refused as a step over 5 μm from the
+    # misplaced chunk. Here chunk 2 holds 5 localizations of its own at its middle frame and a
+    # polynomial rising 12 μm over its frames, which places it 6 μm off and chunk 3's endpoint
+    # prediction 12 μm off; chunk 3 is chunk 1's 60 sites, 100 nm to the right.
+    rng = MersenneTwister(11)
+    sites = [(1.0 + 4rand(rng), 1.0 + 4rand(rng)) for _ in 1:60]
+    e = [[em(x + 0.005randn(rng), y + 0.005randn(rng), r, 1) for (x, y) in sites for r in 1:3];
+         [em(6.0 + 2rand(rng), 6.0 + 2rand(rng), 51, 2) for _ in 1:5];
+         [em(x + 0.100 + 0.005randn(rng), y + 0.005randn(rng), r, 3) for (x, y) in sites for r in 1:3]]
+    s = smld_of(e, 101, 3)
+    m = DC.LegendrePolynomial(s; degree = 1)
+    m.intra[2].dm[1].coefficients .= [6.0]
+    @test_logs (:warn, r"chunk\(s\) \[2\]:") match_mode = :any DC._ccseed_inter_continuous!(m, s)
+    @test m.inter[3].dm ≈ [0.100, 0.0] atol = 0.02
+end
+
+@testset "Continuous: the refine guard compares with all earlier chunks" begin
+    # The same arrangement through driftcorrect on simulated sparse data: the chunk placed against
+    # chunk 1 was moved 490 nm by the refine, pulled by the misplaced chunk 2, and the guard,
+    # which compared with chunk 2 only (no overlap either way), kept the move.
+    rng = MersenneTwister(12)
+    sites = [(1.0 + 4rand(rng), 1.0 + 4rand(rng)) for _ in 1:60]
+    e = [[em(x + 0.005randn(rng), y + 0.005randn(rng), 1, 1) for (x, y) in sites for _ in 1:3];
+         [em(8.0 + 2rand(rng), 8.0 + 2rand(rng), 1, 2) for _ in 1:5];
+         [em(x + 0.100 + 0.005randn(rng), y + 0.005randn(rng), 1, 3) for (x, y) in sites for _ in 1:3]]
+    s = smld_of(e, 1, 3)
+    m = DC.LegendrePolynomial(s; degree = 0)
+    m.inter[3].dm .= [0.590, -0.300]
+    DC._keep_seed_if_refine_loses_overlap!(m, s, [[0.0, 0.0], [0.0, 0.0], [0.100, 0.0]])
+    @test m.inter[3].dm == [0.100, 0.0]
+    # a few shared sites suffice when the refine loses them all: 6 of chunk 3's 60 sites are
+    # chunk 1's (under 5% of all its localizations, the threshold before)
+    e2 = [[em(x + 0.005randn(rng), y + 0.005randn(rng), 1, 1) for (x, y) in sites[1:6] for _ in 1:3];
+          [em(x + 0.100 + 0.005randn(rng), y + 0.005randn(rng), 1, 2) for (x, y) in sites for _ in 1:3];
+          [em(0.5 + 11rand(rng), 6.0 + 5rand(rng), 1, 2) for _ in 1:300]]
+    s2 = smld_of(e2, 1, 2)
+    m2 = DC.LegendrePolynomial(s2; degree = 0)
+    m2.inter[2].dm .= [0.300, 0.0]
+    DC._keep_seed_if_refine_loses_overlap!(m2, s2, [[0.0, 0.0], [0.100, 0.0]])
+    @test m2.inter[2].dm == [0.100, 0.0]
+end
+
 @testset "Continuous: the refine's penalty keeps a correct boundary measurement" begin
     # Codex's round-5 case, as rebuilt by Claude's round-6 review: 200 sites (40 nm precision)
     # shifted 60 nm between two chunks, and 80 sites localized 64 times (20 nm) shifted another
