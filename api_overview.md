@@ -15,9 +15,9 @@ Drift correction uses entropy minimization to find polynomial drift models that 
 
 No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning.
 
-A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
+A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where the CC neither agrees with the endpoint prediction (within 30 nm) nor overlaps the previous chunk significantly better than it and than chance, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
 
-The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy is undone and ends the loop. Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
+The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
 
 ## Types
 
@@ -374,9 +374,9 @@ ub_entropy(x, y, σ_x, σ_y; maxn=200, divmethod="KL") -> Real
 ub_entropy(x, y, z, σ_x, σ_y, σ_z; maxn=200, divmethod="KL") -> Real
 ub_entropy(r::Matrix, σ::Matrix; maxn=200, divmethod="KL") -> Real
 ```
-Upper bound on entropy using k-nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
+Upper bound on the entropy of the localizations' Gaussian mixture, per localization, using each localization's own term and its k nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
 
-**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`
+**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`. The value is an upper bound only with `"KL"`; the others evaluate the same expression with another divergence.
 
 ## Cross-Correlation Functions
 
