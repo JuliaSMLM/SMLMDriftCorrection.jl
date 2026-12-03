@@ -44,7 +44,7 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `backend`: Computation backend (`:cpu`)
 - `iterations`: Number of iterations completed
 - `converged`: Whether convergence was achieved
-- `entropy`: Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number
+- `entropy`: Final entropy bound per localization, in nats (lower is sharper)
 - `history`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 

@@ -138,7 +138,7 @@ Supports warm start via `info.model`.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative)
 - `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
-- `entropy::Float64`: Final entropy value after correction. A sum over localizations, so it scales with their number; divide by `length(smld.emitters)` for a size-independent number
+- `entropy::Float64`: Final entropy bound after correction, per localization, in nats (lower is sharper): the mean entropy of the localizations' Gaussians minus the mean neighbor term (see the theory page)
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
