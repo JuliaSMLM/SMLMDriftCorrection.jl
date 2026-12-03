@@ -181,6 +181,19 @@ end
     end
 end
 
+@testset "findintra! starts a cold fit at zero also for a dataset too small to fit" begin
+    # One localization in dataset 1 (nothing to fit): the coefficients a caller left in the model
+    # are reset by the default cold start and kept with skip_init = true.
+    s = placed([[(0.5, 0.6, 10, 0.01)]])
+    fit = DC.LegendrePolynomial(s; degree = 1).intra[1]
+    fit.dm[1].coefficients .= 0.75
+    DC.findintra!(fit, s, 1, 10)
+    @test fit.dm[1].coefficients == [0.0]
+    fit.dm[1].coefficients .= 0.75
+    DC.findintra!(fit, s, 1, 10; skip_init = true)
+    @test fit.dm[1].coefficients == [0.75]
+end
+
 @testset "maxn below 1 is refused" begin
     s = placed([[(0.5 + 0.3i, 0.6, f, 0.01) for i in 0:5 for f in (1, 100)]])
     @test_throws ArgumentError driftcorrect(s; maxn = 0)

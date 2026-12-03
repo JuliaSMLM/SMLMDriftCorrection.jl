@@ -148,6 +148,16 @@ function findintra!(intra::AbstractIntraDrift,
     ref_coords::Union{Nothing, NamedTuple} = nothing,
     boundary_prior::Union{Nothing, NamedTuple} = nothing)
 
+    # A cold start begins at zero drift (unless warm-started externally), also for a dataset too
+    # small to fit, which keeps that zero. Before 0.2.11 it began at random coefficients of about
+    # 10 nm, from which both candidates below could land in a basin the zero start avoids (a
+    # stationary hand-built sample, 70.6 nm on 1 of 40 starts).
+    if !skip_init
+        for p in intra.dm
+            fill!(p.coefficients, 0.0)
+        end
+    end
+
     idx = [e.dataset for e in smld.emitters] .== dataset
     emitters = smld.emitters[idx]
     N = length(emitters)
@@ -172,15 +182,6 @@ function findintra!(intra::AbstractIntraDrift,
     # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
     # chunk); the prior's end target applies at its last frame.
     nframes = _frame_count(intra)
-    # A cold start begins at zero drift (unless warm-started externally). Before 0.2.11 it began
-    # at random coefficients of about 10 nm, from which both candidates below could land in a
-    # basin the zero start avoids (a stationary hand-built sample, 70.6 nm on 1 of 40 starts).
-    if !skip_init
-        for p in intra.dm
-            fill!(p.coefficients, 0.0)
-        end
-    end
-
     # Convert to parameter vector for optimization
     θ0 = Float64.(intra2theta(intra))
 
