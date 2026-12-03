@@ -24,7 +24,8 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
 - `warm_start=nothing`: Previous model for warm starting optimization. It takes the input's
   frame counts, so its coefficients only seed the fit; datasets the input has beyond the
-  model's start at zero. A model of other spatial dimensions throws an `ArgumentError`
+  model's start at zero. A model of other spatial dimensions throws an `ArgumentError`. With
+  `quality=:fft`, which fits no intra drift, its intra polynomials are applied as they are
 - `verbose=0`: Verbosity level (0=quiet, 1=info, 2=debug)
 - `auto_roi=false`: Set to `true` for faster (but slightly less accurate) estimation using a dense ROI subset
 - `σ_loc=0.010`: Typical localization precision (μm) for ROI sizing
@@ -375,11 +376,15 @@ the shift the dataset ends with, one warning per dataset per call names it as a 
 collection failure (the stage moved between acquisitions; `_warn_dropped_cc!`).
 `dataset_mode` is not read by this tier, so the same warning rule applies with `:continuous`.
 """
-function _driftcorrect_fft!(model::LegendrePolynomial, smld::SMLD,
+function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
                             dataset_mode::Symbol, verbose::Int)
     if verbose > 0
         @info("SMLMDriftCorrection: FFT mode - two-pass cross-correlation alignment")
     end
+    # The output applies the model's intra polynomials (a warm start's; zero otherwise), so the
+    # shifts are measured on positions they have corrected. Before 0.2.12 they were measured on
+    # raw positions and a warm start's drift was corrected twice.
+    smld = _apply_intra_only(smld_in, model)
 
     n_dims = nDims(smld)
     n_datasets = smld.n_datasets
@@ -508,7 +513,9 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld::SMLD,
         end
     end
 
-    _warn_dropped_cc!(model, smld, dropped, fill(false, n_datasets))
+    # the helper applies the model's intra polynomials itself: pass the input, not `smld`, which
+    # they have already corrected
+    _warn_dropped_cc!(model, smld_in, dropped, fill(false, n_datasets))
 
     return (iterations=0, converged=true, history=Float64[])
 end
@@ -1006,6 +1013,23 @@ function _warm_model(warm_start::LegendrePolynomial, smld::SMLD)
         model.inter[d] = deepcopy(warm_start.inter[d])
     end
     return model
+end
+
+"""
+Copy of `smld` with each localization corrected by its dataset's intra polynomial only (`smld`
+itself when every polynomial is zero).
+"""
+function _apply_intra_only(smld::SMLD, model::LegendrePolynomial)
+    all(p -> all(iszero, p.coefficients), (p for intra in model.intra for p in intra.dm)) && return smld
+    out = deepcopy(smld)
+    n_dims = nDims(smld)
+    for e in out.emitters
+        dm = model.intra[e.dataset].dm
+        e.x = correctdrift(e.x, e.frame, dm[1])
+        e.y = correctdrift(e.y, e.frame, dm[2])
+        n_dims == 3 && (e.z = correctdrift(e.z, e.frame, dm[3]))
+    end
+    return out
 end
 
 """
