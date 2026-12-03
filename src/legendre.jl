@@ -113,19 +113,6 @@ function theta2intra!(p::IntraLegendre, θ::Vector{<:Real})
 end
 
 """
-Initialize Legendre coefficients with random values.
-Called by findintra! before optimization.
-"""
-function initialize_random!(p::IntraLegendre, rscale::Real, nframes::Int)
-    for jj = 1:p.ndims
-        n_coeffs = p.dm[jj].degree
-        # For Legendre, coefficients don't need frame-scaling
-        # because basis functions are already normalized to [-1, 1]
-        p.dm[jj].coefficients = rscale * randn(n_coeffs)
-    end
-end
-
-"""
     LegendrePolynomial
 
 Combined intra + inter Legendre drift model.

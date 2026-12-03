@@ -188,7 +188,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     _set_frame_counts!(driftmodel, frame_counts)
     driftmodel.n_frames = smld_work.n_frames
 
-    # Preserve warm-started intra coefficients by skipping random init in findintra!
+    # Preserve warm-started intra coefficients: findintra! otherwise starts them at zero
     skip_init = warm_start !== nothing
 
     # Dispatch to appropriate quality tier (using ROI-subsampled data for estimation)
@@ -544,7 +544,7 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
     if model.intra[1].dm[1].degree > 0
         if verbose > 0
             @info("SMLMDriftCorrection: starting intra-dataset correction" *
-                  (skip_init ? " (warm-started, skipping random init)" : ""))
+                  (skip_init ? " (warm-started)" : ""))
         end
         Threads.@threads for nn = 1:smld.n_datasets
             findintra!(model.intra[nn], smld, nn, maxn; skip_init=skip_init)
@@ -709,7 +709,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
 
         # Re-run intra with inter applied (shifted coordinates).
         # skip_init=true: model already has coefficients from previous iteration/singlepass;
-        # re-randomizing would discard the progress we're trying to refine.
+        # starting again at zero would discard the progress being refined.
         #
         # Merged-cloud intra: in iteration 2+ the inter model is populated, so every
         # dataset has a fully-corrected snapshot available. Pass the other datasets'

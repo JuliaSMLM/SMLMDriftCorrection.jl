@@ -172,6 +172,13 @@ end
                  for f in (phase == 0 ? 1 + r : 100 - r,)]])
     (_, info) = driftcorrect(s; degree = 1, warm_start = DC.LegendrePolynomial(s; degree = 1))
     @test abs(2 * info.model.intra[1].dm[1].coefficients[1]) < 0.005
+    # A cold start begins at zero drift too. Before 0.2.12 it began at random coefficients, and
+    # from the start drawn after Random.seed!(5) both candidates landed on the 70.6 nm span.
+    for seed in (5, 1, 2, 3)
+        Random.seed!(seed)
+        (_, cold) = driftcorrect(s; degree = 1)
+        @test abs(2 * cold.model.intra[1].dm[1].coefficients[1]) < 0.005
+    end
 end
 
 @testset "maxn below 1 is refused" begin

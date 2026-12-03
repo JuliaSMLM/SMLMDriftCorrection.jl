@@ -127,7 +127,7 @@ Two modes:
   cycle when drift is small.
 
 # Keyword Arguments
-- `skip_init=false`: skip random re-init (warm-started externally)
+- `skip_init=false`: keep the coefficients `intra` holds (warm-started externally) instead of starting at zero
 - `ref_coords=nothing`: `NamedTuple` with full-array handoff (one allocation
   per caller, no per-dataset copies).
     - 2D: `(x_all, y_all, σ_x_all, σ_y_all, ds_all, exclude_dataset)`
@@ -172,9 +172,13 @@ function findintra!(intra::AbstractIntraDrift,
     # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
     # chunk); the prior's end target applies at its last frame.
     nframes = _frame_count(intra)
-    # Initialize with small random values (unless warmstarted externally)
+    # A cold start begins at zero drift (unless warm-started externally). Before 0.2.12 it began
+    # at random coefficients of about 10 nm, from which both candidates below could land in a
+    # basin the zero start avoids (a stationary hand-built sample, 70.6 nm on 1 of 40 starts).
     if !skip_init
-        initialize_random!(intra, 0.01, nframes)
+        for p in intra.dm
+            fill!(p.coefficients, 0.0)
+        end
     end
 
     # Convert to parameter vector for optimization
