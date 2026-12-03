@@ -139,8 +139,8 @@ Supports warm start via `info.model`.
 - `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative); a continuation (`driftcorrect(smld, info)`) counts the model it was given as 1 and adds its kept passes
 - `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
 - `entropy::Float64`: Final entropy bound after correction, per localization, in nats (lower is sharper): the mean entropy of the localizations' Gaussians minus the mean neighbor term (see the theory page)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`), each on the data and `maxn` of the call; a continuation's history starts at the entropy of the model it was given; a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
-- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`), each on the data and `maxn` of the call (with `auto_roi`, on the region the fit used; `entropy` is on the corrected output); a continuation's history starts at the entropy of the model it was given; a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
+- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used, including when the region leaves frames of a dataset without localizations and all localizations are fit)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
 - `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
 - `n_chunks::Int`: Chunks per dataset requested for continuous mode (default `0`)

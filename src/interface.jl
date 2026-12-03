@@ -151,18 +151,32 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     roi_indices = nothing  # Track which indices were used (nothing if not subsampled)
 
     if auto_roi
+        # the degree of the polynomials the fit uses: a warm start's (a degree-2 warm start with
+        # degree = 1 was checked for two distinct frames and fit with three coefficients)
+        fit_degree = warm_start === nothing ? degree : warm_start.intra[1].dm[1].degree
         n_locs_total = length(smld_work.emitters)
         n_locs_required = calculate_n_locs_required(smld_work.n_frames;
-            degree=degree, σ_loc=σ_loc, σ_target=σ_target,
+            degree=fit_degree, σ_loc=σ_loc, σ_target=σ_target,
             safety_factor=roi_safety_factor)
 
         # Only subsample if we have significantly more data than needed (2x threshold)
         if n_locs_total > 2 * n_locs_required
-            roi_indices = find_dense_roi(smld_work, n_locs_required)
-            smld_estimation = filter_emitters(smld_work, roi_indices)
-            _warn_datasets_outside_roi(smld_work, smld_estimation)
-            if verbose > 0
-                @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
+            roi = find_dense_roi(smld_work, n_locs_required)
+            smld_roi = filter_emitters(smld_work, roi)
+            # The fit applies each dataset's polynomial to all its localizations, so the region
+            # must hold localizations of each dataset wherever in time it has any; elsewhere the
+            # polynomial is extrapolated (a chunk seen by the region in 200 of its 2000 frames
+            # put its other localizations 4.4 μm off). Otherwise fit all localizations.
+            uncovered = _roi_frame_gaps(smld_work, smld_roi, frame_counts)
+            if isempty(uncovered)
+                roi_indices = roi
+                smld_estimation = smld_roi
+                if verbose > 0
+                    @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
+                end
+            else
+                @warn("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
+                      "$(uncovered) without localizations; fitting all $n_locs_total localizations")
             end
         elseif verbose > 1
             @info("SMLMDriftCorrection: auto_roi not applied (have $n_locs_total, need $n_locs_required)")
@@ -988,24 +1002,48 @@ end
 # ============================================================================
 
 """
-Warn when `auto_roi` leaves a dataset that has localizations with none in its region: that
-dataset keeps its starting model (zero, a warm start's, or in continuous mode a shift chained
-from its neighbor), which no localization of its own has fit. Returns the datasets left out.
+    _roi_frame_gaps(full, roi, frame_counts; nbins = 20) -> Vector{Int}
+
+Datasets whose time the `auto_roi` region does not cover. Over the frames dataset `d` is
+observed in (`full`, from its first to its last, `span` frames), it is listed when:
+- a part of that span, split into `min(nbins, span)` equal parts, holds localizations in
+  `full` but none in `roi`;
+- the first or last frame it is observed in differs between `roi` and `full` by more than
+  1% of the span (at least one frame).
+`roi`'s frames are among `full`'s, so covering every part that holds localizations takes at
+least as many distinct frames as such parts, up to `nbins`: enough to constrain a polynomial of
+degree below `nbins`. The fit applies a dataset's polynomial to all its localizations, so where the region has none
+of them the correction is the polynomial extrapolated (a dataset with no localization in the
+region keeps its starting model). The parts and the tolerance were fractions of the dataset's
+frames before: a dataset observed in frames 901-940 of 2000 was covered by a region holding
+frames 920 and 921, and a degree-1 fit left 78 nm between the frames outside it.
+`frame_counts` gives the number of datasets.
 """
-function _warn_datasets_outside_roi(full::SMLD, roi::SMLD)
-    n = full.n_datasets
-    in_full = falses(n); in_roi = falses(n)
+function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int}; nbins::Int = 20)
+    n = length(frame_counts)
+    frames_full = [Set{Int}() for _ in 1:n]
+    frames_roi = [Set{Int}() for _ in 1:n]
     for e in full.emitters
-        1 <= e.dataset <= n && (in_full[e.dataset] = true)
+        1 <= e.dataset <= n && push!(frames_full[e.dataset], e.frame)
     end
     for e in roi.emitters
-        1 <= e.dataset <= n && (in_roi[e.dataset] = true)
+        1 <= e.dataset <= n && push!(frames_roi[e.dataset], e.frame)
     end
-    lost = findall(in_full .& .!in_roi)
-    isempty(lost) || @warn("SMLMDriftCorrection: auto_roi kept no localizations of dataset(s) $(lost) in its " *
-                           "region, so their drift is not fit to their own localizations; " *
-                           "run with auto_roi=false")
-    return lost
+    function gap(d)
+        isempty(frames_full[d]) && return false
+        isempty(frames_roi[d]) && return true
+        f0, f1 = extrema(frames_full[d])
+        span = f1 - f0 + 1
+        nb = min(nbins, span)
+        part(f) = clamp(cld((f - f0 + 1) * nb, span), 1, nb)
+        in_full = falses(nb); in_roi = falses(nb)
+        foreach(f -> in_full[part(f)] = true, frames_full[d])
+        foreach(f -> in_roi[part(f)] = true, frames_roi[d])
+        any(in_full .& .!in_roi) && return true
+        tol = max(1, cld(span, 100))
+        return minimum(frames_roi[d]) - f0 > tol || f1 - maximum(frames_roi[d]) > tol
+    end
+    return [d for d in 1:n if gap(d)]
 end
 
 """
