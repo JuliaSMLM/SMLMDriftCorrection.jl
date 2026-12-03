@@ -22,7 +22,9 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `maxn=100`: Maximum number of neighbors for entropy calculation
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
-- `warm_start=nothing`: Previous model for warm starting optimization
+- `warm_start=nothing`: Previous model for warm starting optimization. It takes the input's
+  frame counts, so its coefficients only seed the fit; datasets the input has beyond the
+  model's start at zero. A model of other spatial dimensions throws an `ArgumentError`
 - `verbose=0`: Verbosity level (0=quiet, 1=info, 2=debug)
 - `auto_roi=false`: Set to `true` for faster (but slightly less accurate) estimation using a dense ROI subset
 - `σ_loc=0.010`: Typical localization precision (μm) for ROI sizing
@@ -169,7 +171,9 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     # Create drift model (or use warm start)
     # Model is always created from full smld_work to preserve dataset structure
     if warm_start !== nothing
-        driftmodel = deepcopy(warm_start)
+        warm_start.intra[1].ndims == nDims(smld_work) ||
+            throw(ArgumentError("warm_start is $(warm_start.intra[1].ndims)D, the input $(nDims(smld_work))D"))
+        driftmodel = _warm_model(warm_start, smld_work)
         if verbose > 0
             @info("SMLMDriftCorrection: using warm start from previous model")
         end
@@ -988,6 +992,20 @@ function _warn_datasets_outside_roi(full::SMLD, roi::SMLD)
                            "region, so their drift is not fit to their own localizations; " *
                            "run with auto_roi=false")
     return lost
+end
+
+"""
+A copy of `warm_start` to seed a fit of `smld`. A model for another number of datasets seeds
+the datasets both have; the others start at zero, with the warm start's degree.
+"""
+function _warm_model(warm_start::LegendrePolynomial, smld::SMLD)
+    warm_start.ndatasets == smld.n_datasets && return deepcopy(warm_start)
+    model = LegendrePolynomial(smld; degree = warm_start.intra[1].dm[1].degree)
+    for d in 1:min(warm_start.ndatasets, smld.n_datasets)
+        model.intra[d] = deepcopy(warm_start.intra[d])
+        model.inter[d] = deepcopy(warm_start.inter[d])
+    end
+    return model
 end
 
 """

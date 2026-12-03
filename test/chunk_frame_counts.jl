@@ -72,4 +72,10 @@ const DC = SMLMDriftCorrection
     (_, il) = driftcorrect(smld; warm_start = is.model)
     @test DC._frame_count(il.model.intra[1]) == 1001 && il.model.n_frames == 1001
     @test driftcorrect(smld, il; max_iterations = 1)[2] isa DriftInfo
+    # a warm start for another number of datasets seeds the datasets both have
+    (_, i3) = driftcorrect(smld; warm_start = m, quality = :fft)
+    @test i3.model.ndatasets == 1 && DC._frame_count(i3.model.intra[1]) == 1001
+    @test i3.model.intra[1].dm[1].coefficients == m.intra[1].dm[1].coefficients
+    # one of other spatial dimensions is refused
+    @test_throws ArgumentError driftcorrect(smld; warm_start = DC.LegendrePolynomial(3, 1, 1001))
 end
