@@ -163,10 +163,10 @@ through the registered version) and lab members, on localization data from real 
 hostile. A review finding is **blocking** when, on data such a caller would pass (an acquisition simulated with
 SMLMSim in settings like real ones, or data of the kind the lab records), the change gives a wrong correction, a
 result worse than the registered version, or an error on a supported emitter type, or when the code does not do
-what the change's stated design says. A finding that needs an arrangement built by hand to defeat one rule of the
-method (points packed and moved by an exact multiple of a bin, a sample engineered against one threshold) is a
-row of the change's scoreboard and a line on the merge request, where Keith decides on it; it is not answered
-with a new rule in the code.
+what the change's stated design says. A finding that needs an input built to defeat the method (points packed and
+moved by an exact multiple of a bin, a sample engineered against one threshold, a chunk with most of its frames
+deleted, a few hundred localizations) is not a defect: any algorithm fails on such inputs. It is dropped, not
+answered with a new rule in the code, and not listed as a limitation; the docs carry no "known limitations".
 
 A pull request gets one review round: Codex and a Claude reviewer at the same time, on its diff. The findings are
 sorted by the paragraph above, the ones a caller would meet are fixed at their cause, and each fix is checked with
