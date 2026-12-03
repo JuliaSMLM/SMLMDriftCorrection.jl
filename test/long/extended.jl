@@ -304,7 +304,7 @@ using Random
         @test hypot((model_u.inter[1].dm .- model_u.inter[2].dm)...) < 0.050
     end
 
-    # --- Known limit (0.2.9, closed in 0.2.10): :fft on a precise sparse cloud with a faint replica ---
+    # --- :fft on a precise sparse cloud with a faint replica (failed in 0.2.9, fixed in 0.2.10) ---
     # Reference = SMLMSim sites (~5 nm precision) plus a one-localization-per-site
     # replica 25 nm short of the target position; target = the same sites shifted by
     # truth. The 2D sub-pixel fit (gaussian_subpixel_2d) can move the CC peak ~1 bin
@@ -312,7 +312,7 @@ using Random
     # hundreds of nm off (0.2.8: ~61 nm). The bounded 3-point sub-pixel fit planned for
     # 0.2.10 turns this green. The registered path recovers to within ~30 nm here (CC
     # precision plus the arbiter's near-tie rule, also a 0.2.10 item).
-    @testset "Known limit: :fft precise-replica fixture" begin
+    @testset ":fft precise-replica fixture" begin
         Random.seed!(1)
         cam_p = IdealCamera(1:64, 1:64, 0.1)
         (s_p, _) = simulate(StaticSMLMConfig(1.0, 0.13, 50, 2, 300, 50.0, 2, [0.0, 1.0]);
@@ -864,8 +864,7 @@ using Random
                     @test corrected_rmsd_nm(rscale; dseed) < 10
                 end
             end
-            # 0.3 (396 nm RMSD) is past the capture range. A fix flips this assertion; the
-            # limit is documented in Known limits.
+            # 0.3 (396 nm RMSD) is past the capture range. A fix flips this assertion.
             @test_broken corrected_rmsd_nm(0.3) < 10
 
             # --- Inter mode ---

@@ -920,8 +920,9 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # The improvement is relative to the drift-dependent part of the entropy, the mean
         # neighbor term (between 0 and log(k + 1) per localization). Before 0.2.11 the entropy
         # added the drift-independent entropy_HD, a sum over the localizations that dominated
-        # it, and relative to the whole every pass looked like a plateau: the loop stopped
-        # after its second pass.
+        # it, so a pass's improvement relative to the whole was nearly always below the plateau
+        # threshold: the loop stopped at the first pass whose relative improvement was under it,
+        # usually the second.
         #
         # A pass that raises the entropy ends the loop. In continuous mode it is undone: the
         # model before it is kept, since the next pass would start from that same model. In
@@ -1399,7 +1400,7 @@ back to endpoint chaining at that boundary without a warning.
 Measuring avoids two endpoint-chaining failure modes: slow directional residual
 accumulation, and a single bad boundary propagated down the cumulative chain when
 a degree-d polynomial extrapolates poorly at t=±1. A wrong CC is still accepted
-when both candidates overlap poorly (see Known limits in CLAUDE.md).
+when both candidates overlap poorly.
 """
 function _ccseed_inter_continuous!(model::LegendrePolynomial, smld::SMLD; verbose::Int=0)
     n_dims = nDims(smld)

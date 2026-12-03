@@ -74,7 +74,8 @@ end
     # Three datasets. Sparse (about 140 localizations): the first pass raised the entropy, and
     # before 0.2.11 that pass was kept whole and reported as converged. Denser (about 1600),
     # registered: the second pass still lowers the drift-dependent entropy by 1e-3 of itself, and
-    # before 0.2.11 the loop stopped after the first pass whatever the improvement.
+    # before 0.2.11 that improvement was measured against the whole entropy and fell below the
+    # plateau threshold, which ended the loop at its first test.
     for mode in (:registered, :continuous), k_on in (0.05, 0.5)
         min_history = mode == :registered && k_on == 0.5 ? 3 : 1
         s = three_datasets(k_on)
