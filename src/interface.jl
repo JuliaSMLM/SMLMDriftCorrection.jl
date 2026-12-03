@@ -323,7 +323,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     if model.intra[1].ndims != nDims(smld_work)
         throw(ArgumentError("Cannot continue: input and previous model have different spatial dimensions"))
     end
-    # Each dataset's polynomials span its own frames. A model from before 0.2.12 has the longest
+    # Each dataset's polynomials span its own frames. A model from before 0.2.11 has the longest
     # chunk's count on every chunk; its polynomials are re-expressed over each chunk's own frames
     # without changing the drift at any frame (reinterpreting the coefficients instead moved its
     # correction before any fit).
@@ -403,7 +403,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
         @info("SMLMDriftCorrection: FFT mode - two-pass cross-correlation alignment")
     end
     # The output applies the model's intra polynomials (a warm start's; zero otherwise), so the
-    # shifts are measured on positions they have corrected. Before 0.2.12 they were measured on
+    # shifts are measured on positions they have corrected. Before 0.2.11 they were measured on
     # raw positions and a warm start's drift was corrected twice.
     smld = _apply_intra_only(smld_in, model)
 
@@ -905,7 +905,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # refinement being cut short.
         #
         # The improvement is relative to the drift-dependent part of the entropy, the mean
-        # neighbor term (between 0 and log(k + 1) per localization). Before 0.2.12 the entropy
+        # neighbor term (between 0 and log(k + 1) per localization). Before 0.2.11 the entropy
         # added the drift-independent entropy_HD, a sum over the localizations that dominated
         # it, and relative to the whole every pass looked like a plateau: the loop stopped
         # after its second pass.

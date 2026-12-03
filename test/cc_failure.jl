@@ -267,7 +267,7 @@ end
 
 # auto_roi applies each dataset's polynomial to all its localizations, so its region must hold
 # localizations of every dataset wherever in time it has any; otherwise the fit uses all of them.
-# Before 0.2.12 a dataset with none in the region kept its starting model (with a warning), and
+# Before 0.2.11 a dataset with none in the region kept its starting model (with a warning), and
 # one the region saw only in part of its frames was corrected by an extrapolated polynomial.
 @testset "auto_roi fits all localizations when its region leaves a dataset's frames out" begin
     near = jitter_fixture(points, [(0.0, 0.0)])

@@ -172,7 +172,7 @@ function findintra!(intra::AbstractIntraDrift,
     # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
     # chunk); the prior's end target applies at its last frame.
     nframes = _frame_count(intra)
-    # A cold start begins at zero drift (unless warm-started externally). Before 0.2.12 it began
+    # A cold start begins at zero drift (unless warm-started externally). Before 0.2.11 it began
     # at random coefficients of about 10 nm, from which both candidates below could land in a
     # basin the zero start avoids (a stationary hand-built sample, 70.6 nm on 1 of 40 starts).
     if !skip_init

@@ -1,7 +1,7 @@
 # Chunks of one acquisition can differ in length: chunk_smld gives each chunk frames_per_chunk
 # frames and the last chunk also the remainder. Each chunk's polynomials span its own frames, so
 # a chunk's end is its last frame and drift_trajectory draws the chunks on the acquisition's
-# frame axis. Before 0.2.12 every chunk used the longest chunk's frame count: here the trajectory
+# frame axis. Before 0.2.11 every chunk used the longest chunk's frame count: here the trajectory
 # had 1005 points for 1001 frames, chunk 2 started at frame 336 instead of 334, and the drift at
 # the end of chunks 1 and 2 was evaluated 2 frames past their last frame.
 using Test, SMLMDriftCorrection, SMLMSim, Random
@@ -45,7 +45,7 @@ const DC = SMLMDriftCorrection
     # a frame range is clipped to each chunk's own frames
     @test drift_trajectory(m; frames = 331:335).frames == [331:333; 664:666; 997:1001]
 
-    # A model from before 0.2.12 has the longest chunk's count on every chunk. Continuation
+    # A model from before 0.2.11 has the longest chunk's count on every chunk. Continuation
     # re-expresses its polynomials over each chunk's own frames without changing the drift at any
     # frame (resetting the counts moved its correction before any fit; keeping them left the
     # trajectory 1005 frames long and the chunk ends past the chunks).

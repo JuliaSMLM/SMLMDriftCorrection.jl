@@ -375,7 +375,7 @@ cut to itself and its `maxn` nearest others; the terms left out are positive, so
 default `divmethod = "KL"` the value stays an upper bound on the entropy of the mixture of the N
 Gaussians. The bound holds for the KL divergence only: with another `divmethod` the value is
 the same expression and need not bound the entropy (two 10 nm Gaussians 20 nm apart: -6.15
-nats with "Bhattacharyya", the mixture -6.04). Before 0.2.12 it left
+nats with "Bhattacharyya", the mixture -6.04). Before 0.2.11 it left
 out the own term, normalized by `maxn` instead of N, and added the drift-independent
 `entropy_HD` sum instead of the mean component entropy.
 

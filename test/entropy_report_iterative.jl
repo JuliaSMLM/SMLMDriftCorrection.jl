@@ -26,7 +26,7 @@ rows(A) = [A[d, :] for d in axes(A, 1)]
         @test DC.ub_entropy(rows(C)..., rows(σC)...; maxn = k) ≈ h - t rtol = 1e-12
     end
     # three coincident identical Gaussians: the mixture is one Gaussian, entropy log(2πe σ²) in 2D
-    # (before 0.2.12 the value was -9.56, below the mixture's -6.37)
+    # (before 0.2.11 the value was -9.56, below the mixture's -6.37)
     σ = fill(0.01, 3); z = zeros(3)
     @test DC.ub_entropy(z, z, σ, σ; maxn = 2) ≈ log(2π * ℯ * 0.01^2) rtol = 1e-12
     # 101 coincident Gaussians at each of two centers 1 μm apart, maxn = 100 (each localization's
@@ -52,7 +52,7 @@ end
 @testset ":iterative progress is measured on the drift-dependent entropy" begin
     # The entropy is the mean component entropy (the constant, here -6) plus the mean neighbor
     # term. A pass that lowers the neighbor term by 0.5% must not count as a plateau; before
-    # 0.2.12 the test divided by an entropy dominated by an N-scaled sum (about -3e5 for 1e5
+    # 0.2.11 the test divided by an entropy dominated by an N-scaled sum (about -3e5 for 1e5
     # localizations), and that pass looked like 3e-8.
     c = -6.0
     @test DC._entropy_progress(c + 2.0, c + 1.99, c) ≈ 0.005
@@ -72,9 +72,9 @@ end
 
 @testset ":iterative runs while passes lower the entropy" begin
     # Three datasets. Sparse (about 140 localizations): the first pass raised the entropy, and
-    # before 0.2.12 that pass was kept whole and reported as converged. Denser (about 1600),
+    # before 0.2.11 that pass was kept whole and reported as converged. Denser (about 1600),
     # registered: the second pass still lowers the drift-dependent entropy by 1e-3 of itself, and
-    # before 0.2.12 the loop stopped after the first pass whatever the improvement.
+    # before 0.2.11 the loop stopped after the first pass whatever the improvement.
     for mode in (:registered, :continuous), k_on in (0.05, 0.5)
         min_history = mode == :registered && k_on == 0.5 ? 3 : 1
         s = three_datasets(k_on)
@@ -124,7 +124,7 @@ end
 @testset "Continuation compares each pass with its own starting entropy" begin
     s = three_datasets(0.05)
     # a :singlepass result has no history: the first continued pass is compared with the
-    # starting model's entropy (before 0.2.12 a rise was kept)
+    # starting model's entropy (before 0.2.11 a rise was kept)
     (_, i1) = driftcorrect(s; degree = 2, dataset_mode = :continuous)
     (_, i2) = driftcorrect(s, i1; max_iterations = 2)
     @test i2.history[1] ≈ i1.entropy rtol = 1e-12
@@ -155,7 +155,7 @@ end
 end
 
 @testset "A continuation fits all localizations and reports no region" begin
-    # Before 0.2.12 a continuation copied the region indices of the result it was given,
+    # Before 0.2.11 a continuation copied the region indices of the result it was given,
     # although it fits every localization of its input.
     s = three_datasets(0.05)
     (_, i1) = driftcorrect(s; degree = 1)
