@@ -156,6 +156,24 @@ For trajectory plotting in continuous mode:
 traj = drift_trajectory(info.model; cumulative=true)
 ```
 
+## Who calls this package, and what blocks a review
+
+The callers are the lab's analysis pipeline (SMLMAnalysis, which runs drift correction on every acquisition
+through the registered version) and lab members, on localization data from real acquisitions. No input is
+hostile. A review finding is **blocking** when, on data such a caller would pass (an acquisition simulated with
+SMLMSim in settings like real ones, or data of the kind the lab records), the change gives a wrong correction, a
+result worse than the registered version, or an error on a supported emitter type, or when the code does not do
+what the change's stated design says. A finding that needs an arrangement built by hand to defeat one rule of the
+method (points packed and moved by an exact multiple of a bin, a sample engineered against one threshold) is a
+row of the change's scoreboard and a line on the merge request, where Keith decides on it; it is not answered
+with a new rule in the code.
+
+A pull request gets one review round: Codex and a Claude reviewer at the same time, on its diff. The findings are
+sorted by the paragraph above, the ones a caller would meet are fixed at their cause, and each fix is checked with
+one yes-or-no question (is finding N closed); a fix commit is not opened to a second free search. A finding in
+code the previous fix added means that fix was cut wrong: remove it, do not refine it. Core, QA and Long run on
+the first head and on the merging head.
+
 ## Usage Patterns
 
 ### Basic Usage
