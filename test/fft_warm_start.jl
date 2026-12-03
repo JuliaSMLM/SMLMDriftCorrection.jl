@@ -42,3 +42,38 @@ end
         quality = :fft, warm_start = w)
     @test abs(info.model.inter[2].dm[1] - info.model.inter[1].dm[1]) < 5.0
 end
+
+@testset ":fft with a continuous-mode warm model measures against dataset 1's corrected positions" begin
+    # A continuous-mode model has a nonzero first inter shift (`_normalize_continuous!` sets it to
+    # -intra[1](1)). Every :fft pass measures against dataset 1 without that shift, while the
+    # output subtracts it from dataset 1, so chunk 1 ended that far from the rest. One simulated
+    # acquisition of 4000 frames in four chunks, the warm model fitted on another with 0.77 times
+    # its drift: the largest per-chunk offset from truth (global mean removed) must stay small.
+    function acquisition(seed, amp)
+        Random.seed!(seed)
+        (s0, _) = simulate(StaticSMLMConfig(; density = 2.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+                nframes = 4000, framerate = 50.0, ndims = 2, zrange = [-0.4, 0.4]);
+            pattern = Nmer2D(n = 1, d = 0.0), molecule = GenericFluor(; photons = 3000.0, k_on = 0.2, k_off = 10.0),
+            camera = IdealCamera(1:64, 1:64, 0.125))
+        s = deepcopy(s0)
+        for e in s.emitters
+            t = (e.frame - 1) / 3999
+            e.x += amp * (0.10 * t + 0.03 * sin(2π * 0.7 * t))
+            e.y += amp * (-0.06 * t + 0.04 * t^2 + 0.02 * sin(2π * 1.1 * t))
+        end
+        return s0, s
+    end
+    kw = (; dataset_mode = :continuous, chunk_frames = 1000)
+    (_, sa) = acquisition(1, 1.0)
+    (s0b, sb) = acquisition(101, 1.3)
+    (_, ia) = driftcorrect(sa; kw..., degree = 2)
+    @test hypot(ia.model.inter[1].dm...) > 0.01
+    (c, _) = driftcorrect(sb; kw..., quality = :fft, warm_start = ia.model)
+    rx = [c.emitters[i].x - s0b.emitters[i].x for i in eachindex(c.emitters)]
+    ry = [c.emitters[i].y - s0b.emitters[i].y for i in eachindex(c.emitters)]
+    mean(v) = sum(v) / length(v)
+    rx .-= mean(rx); ry .-= mean(ry)
+    chunk = [(e.frame - 1) ÷ 1000 + 1 for e in sb.emitters]
+    worst = maximum(hypot(mean(rx[chunk .== k]), mean(ry[chunk .== k])) for k in 1:4)
+    @test worst < 0.003
+end

@@ -414,6 +414,16 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
         return (iterations=0, converged=true, history=Float64[])
     end
 
+    # Every pass measures a dataset against dataset 1 as the output places it, and the output
+    # subtracts each dataset's shift, dataset 1's included. A warm model whose first shift is not
+    # zero (every continuous-mode model: `_normalize_continuous!` sets it to -intra[1](1)) would
+    # leave dataset 1 that far from the others, so the frame is moved to dataset 1's corrected
+    # positions first. A cold start (all zero) is unchanged.
+    inter1 = copy(model.inter[1].dm)
+    for nn in 1:n_datasets
+        model.inter[nn].dm .-= inter1
+    end
+
     # last CC shift dropped as absurd (> 5 μm) per dataset; checked against the final shift below
     dropped = Vector{Union{Nothing,Vector{Float64}}}(nothing, n_datasets)
 
