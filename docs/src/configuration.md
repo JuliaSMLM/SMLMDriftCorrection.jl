@@ -87,12 +87,12 @@ DriftInfo
 
 # Diagnostics
 info.converged     # true if convergence criterion met
-info.entropy       # final entropy bound per localization, in nats (lower is sharper)
+info.entropy       # final entropy bound per localization, in nats (lower is sharper); not a sum over localizations
 info.elapsed_s     # wall time in seconds
 info.iterations    # iterations completed (0 for :fft, 1 for :singlepass)
 info.residual_correlation  # position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
-info.history       # entropy after the singlepass start and each kept iteration (:iterative only; empty otherwise)
-info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false)
+info.history       # entropy after the singlepass start and each kept iteration, per localization in nats (:iterative only; empty otherwise)
+info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false, if its region is refused, and for every continuation)
 ```
 
 ### Drift Trajectory

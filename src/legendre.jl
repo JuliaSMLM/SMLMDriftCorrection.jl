@@ -117,7 +117,9 @@ end
 
 Combined intra + inter Legendre drift model.
 Contains one IntraLegendre per dataset plus inter-dataset shifts.
-The n_frames field stores the valid frame range for drift evaluation.
+Each dataset's polynomials span that dataset's own frames (`1:_frame_count(intra)`), which are
+fewer than `n_frames` for a shorter chunk of a chunked run. `n_frames` is the longest dataset's
+count, not every chunk's range: evaluate dataset `n` only within its own frames.
 """
 mutable struct LegendrePolynomial <: AbstractIntraInter
     ndatasets::Int

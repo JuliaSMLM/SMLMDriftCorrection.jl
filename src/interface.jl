@@ -23,9 +23,11 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
 - `warm_start=nothing`: Previous model for warm starting optimization. It takes the input's
-  frame counts, so its coefficients only seed the fit; datasets the input has beyond the
-  model's start at zero. A model of other spatial dimensions throws an `ArgumentError`. With
-  `quality=:fft`, which fits no intra drift, its intra polynomials are applied as they are
+  frame counts; datasets the input has beyond the model's start at zero. A model of other
+  spatial dimensions throws an `ArgumentError`. Under `:singlepass` and `:iterative` its
+  coefficients only seed the fit. Under `:fft`, which fits no intra drift, its intra polynomials
+  are applied, not fitted, after being rescaled to the input's frame counts (stretched in time
+  when the lengths differ), so a warm model for `:fft` must describe this acquisition's drift
 - `verbose=0`: Verbosity level (0=quiet, 1=info, 2=debug)
 - `auto_roi=false`: Set to `true` for faster (but slightly less accurate) estimation using a dense ROI subset
 - `σ_loc=0.010`: Typical localization precision (μm) for ROI sizing
@@ -48,7 +50,7 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `iterations`: Number of iterations completed
 - `converged`: Whether convergence was achieved
 - `entropy`: Final entropy bound per localization, in nats (lower is sharper)
-- `history`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `history`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 
 # Errors

@@ -65,9 +65,9 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
 - `converged::Bool`: Whether convergence was achieved
-- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
-- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`)
+- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper); already per localization, not a sum over them
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, each per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
 
 ### AlignConfig
@@ -229,7 +229,7 @@ Combined intra + inter drift model using Legendre polynomial basis.
 
 **Fields:**
 - `ndatasets::Int`: Number of datasets
-- `n_frames::Int`: Frames per dataset
+- `n_frames::Int`: Frames per dataset of the input the model was built for (the longest chunk's count in a chunked run). Each dataset's polynomials span that dataset's own frames, which are fewer for a shorter chunk, so this is not every chunk's range
 - `intra::Vector{IntraLegendre}`: Per-dataset polynomial models
 - `inter::Vector{InterShift}`: Per-dataset constant shifts
 
@@ -290,7 +290,7 @@ Evaluate intra-dataset Legendre drift at a specific frame across all dimensions.
 ```julia
 endpoint_drift(intra::IntraLegendre) -> Vector
 ```
-Evaluate Legendre drift at the last frame of a dataset. Evaluates at t=+1 in Legendre domain.
+Evaluate Legendre drift at the last frame of a dataset (its own frame count, which can be shorter than the model's `n_frames` for a chunk). Evaluates at t=+1 in Legendre domain, except for a one-frame dataset, which evaluates at t=0.
 
 ### startpoint_drift
 ```julia
@@ -366,7 +366,7 @@ Per-dataset constant shift for inter-dataset alignment.
 entropy_HD(σ_x::Vector, σ_y::Vector) -> Real
 entropy_HD(σ_x::Vector, σ_y::Vector, σ_z::Vector) -> Real
 ```
-Base entropy term H_i(D) from localization uncertainties only.
+Drift-independent first term of the intra cost, from localization uncertainties only: the sum over localizations of `½ log(2πe) + ½ Σ_k log σ_k` (not the full component entropy H_i, and not what `info.entropy` reports, which is per localization).
 
 ### ub_entropy
 ```julia
