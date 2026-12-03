@@ -278,27 +278,28 @@ end
     (_, info) = driftcorrect(s; auto_roi = true, degree = 0, maxn = 3)
     @test info.roi_indices === nothing
 
-    counts = fill(s.n_frames, 2)
     sub(f) = BasicSMLD(filter(f, s.emitters), s.camera, s.n_frames, 2, Dict{String,Any}())
-    @test DC._roi_frame_gaps(s, s, counts) == Int[]
-    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 1), counts) == [2]
+    @test DC._roi_frame_gaps(s, s, 2) == Int[]
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 1), 2) == [2]
     # dataset 1 seen only in the first half of its frames, dataset 2 throughout
-    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 2 || 2e.frame <= s.n_frames), counts) == [1]
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 2 || 2e.frame <= s.n_frames), 2) == [1]
 
-    # The parts and the tolerance are fractions of the frames a dataset is observed in, not of all
-    # its frames. Codex review round 6: in 2000 frames, localizations at frames 901, 950 and 1000
-    # (all in one twentieth of the frames), the region holding only those at frame 950 (a degree-1
-    # fit left 79 nm between the frames outside the region). Round 7: observed in frames 901-940,
-    # the region holding frames 920 and 921 (78 nm). Both passed when the parts were twentieths of
+    # The parts are fractions of the frames a dataset is observed in, not of all its frames. Codex
+    # review round 6: in 2000 frames, localizations at frames 901, 950 and 1000 (all in one
+    # twentieth of the frames), the region holding only those at frame 950 (a degree-1 fit left
+    # 79 nm between the frames outside the region). Round 7: observed in frames 901-940, the
+    # region holding frames 920 and 921 (78 nm). Both passed when the parts were twentieths of
     # the 2000 frames.
     em1(f) = Emitter2DFit{Float64}(1.0, 1.0, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1)
     seen(fs) = BasicSMLD([em1(f) for f in fs for _ in 1:4], s.camera, 2000, 1, Dict{String,Any}())
-    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((950,)), [2000]) == [1]
-    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((901, 950, 1000)), [2000]) == Int[]
-    @test DC._roi_frame_gaps(seen(901:940), seen((920, 921)), [2000]) == [1]
-    # every part covered, but the region's first frame 30 frames into a 1000-frame span (over 1%)
-    @test DC._roi_frame_gaps(seen(1:1000), seen(31:1000), [2000]) == [1]
-    @test DC._roi_frame_gaps(seen(1:1000), seen(5:1000), [2000]) == Int[]
+    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((950,)), 1) == [1]
+    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((901, 950, 1000)), 1) == Int[]
+    @test DC._roi_frame_gaps(seen(901:940), seen((920, 921)), 1) == [1]
+    # observed in frames 1-1000, the region missing frames 400-600 (parts 9-12 of 20): refused;
+    # the region's first and last observed frames are the full data's, so only the parts see it
+    @test DC._roi_frame_gaps(seen(1:1000), seen([1:399; 601:1000]), 1) == [1]
+    # a region starting 30 frames in still covers every part
+    @test DC._roi_frame_gaps(seen(1:1000), seen(31:1000), 1) == Int[]
 end
 
 # auto_roi sizes its region for the degree of the polynomials the fit uses, a warm start's.

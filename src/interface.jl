@@ -167,7 +167,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
             # must hold localizations of each dataset wherever in time it has any; elsewhere the
             # polynomial is extrapolated (a chunk seen by the region in 200 of its 2000 frames
             # put its other localizations 4.4 μm off). Otherwise fit all localizations.
-            uncovered = _roi_frame_gaps(smld_work, smld_roi, frame_counts)
+            uncovered = _roi_frame_gaps(smld_work, smld_roi, smld_work.n_datasets)
             if isempty(uncovered)
                 roi_indices = roi
                 smld_estimation = smld_roi
@@ -1012,25 +1012,22 @@ end
 # ============================================================================
 
 """
-    _roi_frame_gaps(full, roi, frame_counts; nbins = 20) -> Vector{Int}
+    _roi_frame_gaps(full, roi, n_datasets; nbins = 20) -> Vector{Int}
 
 Datasets whose time the `auto_roi` region does not cover. Over the frames dataset `d` is
-observed in (`full`, from its first to its last, `span` frames), it is listed when:
-- a part of that span, split into `min(nbins, span)` equal parts, holds localizations in
-  `full` but none in `roi`;
-- the first or last frame it is observed in differs between `roi` and `full` by more than
-  1% of the span (at least one frame).
-`roi`'s frames are among `full`'s, so covering every part that holds localizations takes at
-least as many distinct frames as such parts, up to `nbins`: enough to constrain a polynomial of
-degree below `nbins`. The fit applies a dataset's polynomial to all its localizations, so where the region has none
-of them the correction is the polynomial extrapolated (a dataset with no localization in the
-region keeps its starting model). The parts and the tolerance were fractions of the dataset's
-frames before: a dataset observed in frames 901-940 of 2000 was covered by a region holding
-frames 920 and 921, and a degree-1 fit left 78 nm between the frames outside it.
-`frame_counts` gives the number of datasets.
+observed in (`full`, from its first to its last, `span` frames), it is listed when a part of
+that span, split into `min(nbins, span)` equal parts, holds localizations in `full` but none
+in `roi`. `roi`'s frames are among `full`'s, so covering every part that holds localizations
+takes at least as many distinct frames as there are such parts (up to `min(nbins, span)`), which
+is enough to constrain a polynomial of degree below that number. The fit applies a dataset's
+polynomial to all its localizations, so where the region has none of them the correction is the
+polynomial extrapolated (a dataset with no localization in the region keeps its starting
+model). The parts are fractions of the frames the dataset is observed in, not of all its
+frames: a dataset observed in frames 901-940 of 2000 was covered by a region holding frames 920
+and 921, and a degree-1 fit left 78 nm between the frames outside it.
 """
-function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int}; nbins::Int = 20)
-    n = length(frame_counts)
+function _roi_frame_gaps(full::SMLD, roi::SMLD, n_datasets::Int; nbins::Int = 20)
+    n = n_datasets
     frames_full = [Set{Int}() for _ in 1:n]
     frames_roi = [Set{Int}() for _ in 1:n]
     for e in full.emitters
@@ -1049,9 +1046,7 @@ function _roi_frame_gaps(full::SMLD, roi::SMLD, frame_counts::Vector{Int}; nbins
         in_full = falses(nb); in_roi = falses(nb)
         foreach(f -> in_full[part(f)] = true, frames_full[d])
         foreach(f -> in_roi[part(f)] = true, frames_roi[d])
-        any(in_full .& .!in_roi) && return true
-        tol = max(1, cld(span, 100))
-        return minimum(frames_roi[d]) - f0 > tol || f1 - maximum(frames_roi[d]) > tol
+        return any(in_full .& .!in_roi)
     end
     return [d for d in 1:n if gap(d)]
 end
