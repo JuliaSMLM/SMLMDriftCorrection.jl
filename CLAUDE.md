@@ -163,6 +163,25 @@ For trajectory plotting in continuous mode, use the default: the fitted drift pe
 traj = drift_trajectory(info.model)
 ```
 
+## Who calls this package, and what blocks a review
+
+The callers are the lab's analysis pipeline (SMLMAnalysis: its optional drift step runs `driftcorrect` in
+registered or continuous mode at any quality tier, and its channel-alignment step runs `align_smld`) and lab
+members' own scripts, on localization data from real acquisitions. No input is hostile.
+
+| A finding is | when |
+|---|---|
+| **Blocking** | on data such a caller would pass (an acquisition simulated with SMLMSim in settings like real ones, or data of the kind the lab records), the change gives a wrong correction, a result worse than the version in General, an error, or behavior other than its stated design; or, in docs, text that contradicts the code or tells a caller something wrong |
+| **Dropped** | it needs an input built to defeat the method: points packed and moved by an exact multiple of a bin, a sample engineered against one threshold, a chunk with most of its frames or localizations deleted. Any algorithm fails on such inputs. It gets no new rule in the code and is not listed as a limitation; the docs carry no "known limitations" |
+| **Dropped, test removed** | a test on such a built input turns red and the same failure does not appear on a realistic input: the pull request deletes the test and says why |
+
+A pull request gets one review round: Codex and a Claude reviewer at the same time, on its diff. The session that
+owns the pull request sorts the findings by the table and lists the dropped ones, with the reason, on its merge
+page, not in the repository. Each blocking finding is fixed at its cause and checked with one yes-or-no question
+(is finding N closed); a fix commit is not opened to a second free search. A real finding in code a fix of the same
+round added means that fix was cut wrong: redo it at the cause rather than patch it. Core, QA and Long run on the
+first head and on the merging head.
+
 ## Usage Patterns
 
 ### Basic Usage
