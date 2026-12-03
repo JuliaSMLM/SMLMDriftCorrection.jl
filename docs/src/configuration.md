@@ -24,7 +24,7 @@ The `quality` parameter selects the algorithm complexity:
 
 - **`:fft`** -- Fast cross-correlation of histogram images. No intra-dataset correction. Best for quick previews or very large datasets. It ignores `dataset_mode`.
 - **`:singlepass`** (default) -- One pass of entropy-based intra-dataset correction followed by cross-correlation-seeded, entropy-refined inter-dataset alignment. Good balance of speed and accuracy.
-- **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement < 1e-4, both dataset modes). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
+- **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
 
 ### Dataset Modes
 
@@ -51,7 +51,7 @@ Each chunk gets its own polynomial; consecutive chunks are aligned by cross-corr
 
 ### Auto-ROI
 
-When `auto_roi=true`, the algorithm selects a dense rectangular subregion of the field of view for drift estimation, then applies the fitted model to all localizations. This can significantly speed up processing for large datasets while trading some accuracy (~1.4 nm vs ~0.5 nm RMSD in testing). A dataset with localizations but none in the subregion keeps its starting model, which none of its own localizations fit; a warning names such datasets, and `auto_roi=false` avoids it.
+When `auto_roi=true`, the algorithm selects a dense rectangular subregion of the field of view for drift estimation, then applies the fitted model to all localizations. This can significantly speed up processing for large datasets while trading some accuracy (~1.4 nm vs ~0.5 nm RMSD in testing). The subregion is used only when it holds localizations of every dataset (every chunk, in chunked continuous mode) wherever in time the dataset has any: over the frames the dataset is observed in, from its first to its last, each twentieth that has localizations must have some in the subregion, and the subregion's first and last observed frames must lie within 1% of that span of the dataset's. The subregion is sized with the degree of the model actually fitted (a warm start's). Otherwise the fitted polynomial would be extrapolated to the other localizations' frames, and the run fits all localizations instead (`info.roi_indices` is then `nothing`).
 
 The ROI size is determined by `σ_loc`, `σ_target`, and `roi_safety_factor`:
 
@@ -87,11 +87,11 @@ DriftInfo
 
 # Diagnostics
 info.converged     # true if convergence criterion met
-info.entropy       # final entropy value (sum over localizations; divide by length(smld.emitters) for a size-independent number)
+info.entropy       # final entropy bound per localization, in nats (lower is sharper)
 info.elapsed_s     # wall time in seconds
 info.iterations    # iterations completed (0 for :fft, 1 for :singlepass)
 info.residual_correlation  # position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
-info.history       # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
+info.history       # entropy after the singlepass start and each kept iteration (:iterative only; empty otherwise)
 info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false)
 ```
 
