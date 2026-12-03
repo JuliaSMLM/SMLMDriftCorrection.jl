@@ -120,3 +120,48 @@ end
     @test shift(icont.model) ≈ 200 atol = 0.5
     @test icont.converged
 end
+
+@testset "Continuation compares each pass with its own starting entropy" begin
+    s = three_datasets(0.05)
+    # a :singlepass result has no history: the first continued pass is compared with the
+    # starting model's entropy (before 0.2.12 a rise was kept)
+    (_, i1) = driftcorrect(s; degree = 2, dataset_mode = :continuous)
+    (_, i2) = driftcorrect(s, i1; max_iterations = 2)
+    @test i2.history[1] ≈ i1.entropy rtol = 1e-12
+    @test issorted(i2.history; rev = true)
+    @test i2.entropy ≈ i2.history[end] rtol = 1e-12
+    # a result fit with another maxn: its history is not comparable, the baseline is recomputed
+    # (before, a real improvement was rejected against the old maxn's value)
+    (_, i3) = driftcorrect(s; quality = :iterative, maxn = 1)
+    (_, i4) = driftcorrect(s, i3; maxn = 100, max_iterations = 2)
+    @test i4.iterations == length(i4.history)
+    # a continuation's history is its own, from the model it was given on its data and maxn
+    # (appending to i3's maxn-1 history showed a pass that raised the entropy as a fall)
+    @test i4.history[1] ≈ DC._compute_entropy(DC.correctdrift(s, i3.model), 100) rtol = 1e-12
+    @test issorted(i4.history[1:end-1]; rev = true)   # registered: the last pass may stand
+    (_, i5) = driftcorrect(s, i3; maxn = 1, max_iterations = 0)
+    @test i5.iterations == 1 && length(i5.history) == 1
+end
+
+@testset "A continued :fft result counts its own history" begin
+    rng = MersenneTwister(10)
+    em(x, y, f, d) = Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.005, 0.005, 0.0, 0.0; σ_xy = 0.0, frame = f, dataset = d)
+    S = [(1.0 + 10rand(rng), 1.0 + 10rand(rng)) for _ in 1:60]
+    s = BasicSMLD([em(x + 0.005randn(rng) + (d - 1) * 0.03, y + 0.005randn(rng), r, d) for d in 1:2 for (x, y) in S for r in 1:3],
+                  IdealCamera(1:128, 1:128, 0.1), 3, 2, Dict{String, Any}())
+    (_, f) = driftcorrect(s; quality = :fft, degree = 0)
+    (_, c) = driftcorrect(s, f; max_iterations = 2)
+    @test c.iterations == length(c.history)
+end
+
+@testset "A continuation fits all localizations and reports no region" begin
+    # Before 0.2.12 a continuation copied the region indices of the result it was given,
+    # although it fits every localization of its input.
+    s = three_datasets(0.05)
+    (_, i1) = driftcorrect(s; degree = 1)
+    with_roi = DC.DriftInfo(; model = i1.model, elapsed_s = i1.elapsed_s, backend = i1.backend,
+        iterations = i1.iterations, converged = i1.converged, entropy = i1.entropy, history = i1.history,
+        roi_indices = collect(1:10), residual_correlation = i1.residual_correlation)
+    (_, i2) = driftcorrect(s, with_roi; max_iterations = 0)
+    @test i2.roi_indices === nothing
+end

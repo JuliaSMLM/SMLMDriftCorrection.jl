@@ -349,9 +349,10 @@ using Random
     # --- Test continuation (dispatch on DriftInfo) ---
     @testset "DriftInfo continuation" begin
         (smld1, info1) = DC.driftcorrect(smld_drift; quality=:singlepass)
-        (smld2, info2) = DC.driftcorrect(smld1, info1; max_iterations=2)
+        (smld2, info2) = DC.driftcorrect(smld_drift, info1; max_iterations=2)
         @test info2 isa DC.DriftInfo
-        @test info2.iterations > info1.iterations
+        @test info2.iterations >= info1.iterations
+        @test info2.iterations == length(info2.history)
         print("Continuation: $(info1.iterations) -> $(info2.iterations) iterations\n")
     end
 

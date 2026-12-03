@@ -247,7 +247,10 @@ end
 Continue drift correction from a previous result using the model from `info`.
 Pass the original, uncorrected `smld`. Continuation reuses the original run's
 `dataset_mode` and chunking, including for chunked continuous results.
-Corrections preserve the input's dataset and frame numbering.
+Corrections preserve the input's dataset and frame numbering. The returned `history` and
+`iterations` describe this call: the history starts at the entropy of the model it was given,
+on this input and `maxn`, counted as the first iteration. Continuation fits all localizations,
+so `roi_indices` is `nothing`.
 
 # Keyword Arguments
 - `dataset_mode=info.dataset_mode`: Dataset mode (`:registered` or `:continuous`)
@@ -313,10 +316,14 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     _rebase_frame_counts!(model, chunk_info === nothing ? fill(smld_work.n_frames, smld_work.n_datasets) :
                                                           _chunk_frame_counts(chunk_info))
 
-    # Continue with iterative refinement
+    # Continue with iterative refinement. The history and the iteration count describe this call:
+    # they start at the model it was given, on this input and maxn, counted as the first entry as
+    # a fresh run counts its singlepass start. Appending to the previous history mixed entropies
+    # of other data or another maxn into one series (a maxn 1 -> 100 continuation showed a pass
+    # that raised the entropy as a fall).
     iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
                                           convergence_tol, verbose,
-                                          info.iterations, copy(info.history);
+                                          1, Float64[];
                                           warned=fill(false, smld_work.n_datasets))
 
     # Apply corrections
@@ -345,7 +352,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
         converged = iter_result.converged,
         entropy = final_entropy,
         history = iter_result.history,
-        roi_indices = info.roi_indices,  # Preserve ROI from original call
+        roi_indices = nothing,  # continuation fits all localizations of the input it is given
         residual_correlation = residual_corr,
         dataset_mode,
         chunk_frames,
