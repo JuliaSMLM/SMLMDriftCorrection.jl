@@ -35,7 +35,7 @@ entropy-based cost function and adaptive KDTree neighbor building.
 # Quality Tiers
 - `:fft`: Fast cross-correlation only (~10x faster, less accurate)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
-- `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement < 1e-4, both dataset modes)
+- `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
 
 # Returns
 Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
@@ -45,7 +45,7 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `iterations`: Number of iterations completed
 - `converged`: Whether convergence was achieved
 - `entropy`: Final entropy bound per localization, in nats (lower is sharper)
-- `history`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `history`: Entropy after the singlepass start and after each kept iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 
 # Errors
@@ -557,12 +557,13 @@ function _driftcorrect_singlepass!(model::LegendrePolynomial, smld::SMLD,
     return (iterations=1, converged=true, history=Float64[])
 end
 
-# Relative entropy-improvement threshold for declaring iterative convergence.
+# Relative entropy-improvement threshold for declaring iterative convergence, on the
+# drift-dependent part of the entropy (`_entropy_progress`).
 # The global merged-cloud entropy is nearly insensitive to a single dataset's inter
-# shift (one dataset is ~1/N of the cloud, so a tens-of-nm shift moves the cost
-# <1e-6). The inter parameters therefore sit in a near-flat cost basin: each
-# iteration re-nudges them > convergence_tol while the entropy is unchanged, so a
-# parameter-movement test never converges. Stop when the cost itself plateaus.
+# shift (one dataset is ~1/N of the cloud). The inter parameters therefore sit in a
+# near-flat cost basin: each iteration re-nudges them > convergence_tol while the entropy
+# is unchanged, so a parameter-movement test never converges. Stop when the cost itself
+# plateaus.
 const _ENTROPY_REL_TOL = 1.0e-4
 
 # Neighbor radius (μm) for the CC-primary overlap arbiter: per dataset, whichever of
@@ -603,18 +604,10 @@ function _driftcorrect_iterative!(model::LegendrePolynomial, smld::SMLD,
     _driftcorrect_singlepass!(model, smld, dataset_mode, maxn, verbose, shift_scale;
                               skip_init=skip_init, warned=warned)
 
-    # Compute initial entropy
-    smld_corrected = correctdrift(smld, model)
-    initial_entropy = _compute_entropy(smld_corrected, maxn)
-    history = Float64[initial_entropy]
-
-    if verbose > 0
-        @info("SMLMDriftCorrection: initial entropy = $initial_entropy")
-    end
-
-    # Continue with iterative refinement
+    # Continue with iterative refinement (its history starts with the entropy after the
+    # singlepass start, computed inside)
     result = _driftcorrect_iterate!(model, smld, dataset_mode, maxn, max_iterations - 1,
-                                     convergence_tol, verbose, 1, history, shift_scale; warned=warned)
+                                     convergence_tol, verbose, 1, Float64[], shift_scale; warned=warned)
 
     # Automatic warm-start retry if not converged: the iterative loop can get
     # stuck in a local minimum where intra and inter fight each other. Restarting
@@ -650,9 +643,24 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
     n_dims = model.intra[1].ndims
     converged = false
     iteration = starting_iteration
+    # The drift-independent part of the monitored entropy (see the plateau test below)
+    entropy_constant = _entropy_constant(smld, maxn)
+    # Each pass is compared with the entropy of the model it started from, computed here on this
+    # call's data and maxn. It starts an empty history (a fresh :iterative run after its singlepass
+    # start, and every continuation); a retry continues its own run's history, on the same data
+    # and maxn.
+    prev_entropy = _compute_entropy(correctdrift(smld, model), maxn)
+    isempty(history) && push!(history, prev_entropy)
+    if verbose > 0
+        @info("SMLMDriftCorrection: starting entropy = $prev_entropy")
+    end
 
     for iter = 1:max_iterations
         iteration += 1
+
+        # The model before this pass, kept if the pass raises the entropy
+        intra_before = deepcopy(model.intra)
+        inter_before = deepcopy(model.inter)
 
         # Snapshot BOTH inter-shifts and intra drift vectors at [1, mid, end]
         # before the pass. Convergence check below uses the max of their deltas,
@@ -846,10 +854,55 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # on a relative-improvement plateau (both modes). The intra Legendre has no
         # P_0 term, so a flat-entropy param move is degenerate wobble, not a real
         # refinement being cut short.
-        if length(history) >= 2
-            prev_entropy = history[end-1]
-            rel_impr = (prev_entropy - current_entropy) / max(abs(prev_entropy), eps())
-            if rel_impr < _ENTROPY_REL_TOL
+        #
+        # The improvement is relative to the drift-dependent part of the entropy, the mean
+        # neighbor term (between 0 and log(k + 1) per localization). Before 0.2.12 the entropy
+        # added the drift-independent entropy_HD, a sum over the localizations that dominated
+        # it, and relative to the whole every pass looked like a plateau: the loop stopped
+        # after its second pass.
+        #
+        # A pass that raises the entropy ends the loop. In continuous mode it is undone: the
+        # model before it is kept, since the next pass would start from that same model. In
+        # registered mode its inter shifts stand (the arbiter chose them) and its intra models
+        # are kept only if they lower the entropy at those shifts. history ends with the
+        # entropy of the model returned.
+        begin
+            rel_impr = _entropy_progress(prev_entropy, current_entropy, entropy_constant)
+            prev_entropy = current_entropy
+            if rel_impr < 0 && dataset_mode == :registered
+                # Registered: the inter shifts are the overlap arbiter's choice, made because the
+                # merged-cloud entropy is ~1/N blind to one dataset's offset (a bright spot can
+                # make it prefer a wrong shift), so they stand. The intra pass is kept only if it
+                # lowers the entropy at those shifts.
+                intra_after = model.intra
+                model.intra = intra_before
+                entropy_intra_before = _compute_entropy(correctdrift(smld, model), maxn)
+                if current_entropy <= entropy_intra_before
+                    model.intra = intra_after
+                else
+                    history[end] = entropy_intra_before
+                end
+                converged = true
+                if verbose > 0
+                    @info("SMLMDriftCorrection: iteration $iteration raised the entropy " *
+                          "(relative change $(round(-rel_impr, sigdigits=2))); kept its inter shifts and the " *
+                          "intra model with the lower entropy, and stopped")
+                end
+                break
+            elseif rel_impr < 0
+                for n in 1:n_datasets
+                    model.intra[n] = intra_before[n]
+                    model.inter[n] = inter_before[n]
+                end
+                pop!(history)
+                converged = true
+                if verbose > 0
+                    @info("SMLMDriftCorrection: iteration $iteration raised the entropy " *
+                          "(relative change $(round(-rel_impr, sigdigits=2))); kept the model before it")
+                end
+                iteration -= 1  # info.iterations counts the kept passes, as info.history does
+                break
+            elseif rel_impr < _ENTROPY_REL_TOL
                 converged = true
                 if verbose > 0
                     @info("SMLMDriftCorrection: entropy plateau after $iteration iterations " *
@@ -1404,4 +1457,32 @@ function _compute_entropy(smld::SMLD, maxn::Int)
     else
         return ub_entropy(x, y, σ_x, σ_y; maxn=maxn)
     end
+end
+
+"""
+    _entropy_progress(prev, current, constant) -> Float64
+
+Relative improvement from entropy `prev` to `current` (values of `_compute_entropy`) of
+their drift-dependent part, the mean neighbor term: `(prev - current) / (prev - constant)`,
+`constant` the drift-independent `_entropy_constant`. Negative when the entropy rose.
+"""
+function _entropy_progress(prev::Real, current::Real, constant::Real)
+    return (prev - current) / max(abs(prev - constant), eps())
+end
+
+"""
+The drift-independent part of `_compute_entropy(smld, maxn)`, its value were every
+localization to coincide with its k = min(maxn, N - 1) nearest others: the mean entropy of the
+localizations' Gaussians (`_component_entropy_mean`), which correction does not change, plus
+log(N / (k + 1)). The entropy less this is the drift-dependent part,
+log(k + 1) - mean log(1 + Σ_j exp(-KL_ij)), between 0 and log(k + 1).
+"""
+function _entropy_constant(smld::SMLD, maxn::Int)
+    σ_x = Float64[e.σ_x for e in smld.emitters]
+    σ_y = Float64[e.σ_y for e in smld.emitters]
+    N = length(σ_x)
+    k = min(maxn, N - 1)
+    h = nDims(smld) == 3 ? _component_entropy_mean(σ_x, σ_y, Float64[e.σ_z for e in smld.emitters]) :
+                           _component_entropy_mean(σ_x, σ_y)
+    return h + log(N / (k + 1))
 end

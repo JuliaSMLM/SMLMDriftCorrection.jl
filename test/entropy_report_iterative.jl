@@ -35,3 +35,88 @@ rows(A) = [A[d, :] for d in axes(A, 1)]
     σ = fill(0.01, 202); x = [fill(0.0, 101); fill(1.0, 101)]; y = zeros(202)
     @test DC.ub_entropy(x, y, σ, σ; maxn = 100) ≈ log(2π * ℯ * 0.01^2) + log(2) rtol = 1e-12
 end
+
+@testset "The drift-independent part of the reported entropy" begin
+    # ub_entropy less _entropy_constant (mean component entropy + log(N/(k+1))) is the neighbor
+    # term, between 0 (all k neighbors coincide) and log(k+1) (none overlaps)
+    em(x, y) = Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.005, 0.005, 0.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)
+    smld_of(e) = BasicSMLD(e, IdealCamera(1:128, 1:128, 0.1), 1, 1, Dict{String, Any}())
+    k = 5
+    far = smld_of([em(1.0 + 0.5i, 1.0) for i in 1:12])
+    same = smld_of([em(1.0, 1.0) for _ in 1:12])
+    ub(sd) = DC._compute_entropy(sd, k)
+    @test ub(far) - DC._entropy_constant(far, k) ≈ log(k + 1) atol = 1e-9
+    @test ub(same) - DC._entropy_constant(same, k) ≈ 0 atol = 1e-9
+end
+
+@testset ":iterative progress is measured on the drift-dependent entropy" begin
+    # The entropy is the mean component entropy (the constant, here -6) plus the mean neighbor
+    # term. A pass that lowers the neighbor term by 0.5% must not count as a plateau; before
+    # 0.2.12 the test divided by an entropy dominated by an N-scaled sum (about -3e5 for 1e5
+    # localizations), and that pass looked like 3e-8.
+    c = -6.0
+    @test DC._entropy_progress(c + 2.0, c + 1.99, c) ≈ 0.005
+    @test DC._entropy_progress(c + 2.0, c + 2.01, c) < 0
+end
+
+function three_datasets(k_on)
+    Random.seed!(21)
+    (truth, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 3,
+            nframes = 300, framerate = 50.0, ndims = 2, zrange = [0.0, 1.0]);
+        pattern = Nmer2D(n = 4, d = 0.2),
+        molecule = GenericFluor(; photons = 5000.0, k_on, k_off = 50.0),
+        camera = IdealCamera(1:32, 1:32, 0.1))
+    drift = DC.LegendrePolynomial(truth; degree = 2, initialize = "random", rscale = 0.05)
+    return DC.applydrift(truth, drift)
+end
+
+@testset ":iterative runs while passes lower the entropy" begin
+    # Three datasets. Sparse (about 140 localizations): the first pass raised the entropy, and
+    # before 0.2.12 that pass was kept whole and reported as converged. Denser (about 1600),
+    # registered: the second pass still lowers the drift-dependent entropy by 1e-3 of itself, and
+    # before 0.2.12 the loop stopped after the first pass whatever the improvement.
+    for mode in (:registered, :continuous), k_on in (0.05, 0.5)
+        min_history = mode == :registered && k_on == 0.5 ? 3 : 1
+        s = three_datasets(k_on)
+        (_, info) = driftcorrect(s; quality = :iterative, dataset_mode = mode)
+        @test info.converged
+        @test length(info.history) >= min_history
+        # continuous: a pass that raises the entropy is undone. Registered: the arbiter's
+        # shifts stand, so only the history before the last entry must fall.
+        @test issorted(mode == :continuous ? info.history : info.history[1:end-1]; rev = true)
+        # the returned model is the one whose entropy the history ends with
+        @test info.entropy ≈ info.history[end] rtol = 1e-12
+        # iterations counts the singlepass start and the kept passes, as the history does
+        @test info.iterations == length(info.history)
+    end
+end
+
+@testset "Registered :iterative keeps the arbiter's shift when the entropy prefers another" begin
+    # 40 sites on a 500 nm grid at 2 nm precision, the second dataset 200 nm to the right, plus one
+    # spot localized 60 times per dataset at the same place. The merged-cloud entropy (dominated
+    # by the spot) rates 0 nm better than the 200 nm the cross-correlation and the overlap arbiter
+    # find. A registered pass that moves a model at 0 nm to 200 nm raises the entropy; undoing
+    # it whole, as continuous mode does, would discard the arbiter's shift.
+    em = Emitter2DFit{Float64}[]
+    for d in 1:2, i in 0:7, j in 0:4
+        push!(em, Emitter2DFit{Float64}(0.625 + 0.5i + (d == 2 ? 0.200 : 0.0), 0.625 + 0.5j, 1000.0, 10.0,
+                                        0.002, 0.002, 0.0, 0.0; σ_xy = 0.0, frame = 1, dataset = d))
+    end
+    for d in 1:2, r in 1:60
+        push!(em, Emitter2DFit{Float64}(2.3, 2.9, 1000.0, 10.0, 0.002, 0.002, 0.0, 0.0;
+                                        σ_xy = 0.0, frame = r, dataset = d))
+    end
+    s = BasicSMLD(em, IdealCamera(1:64, 1:64, 0.1), 60, 2, Dict{String, Any}())
+    shift(m) = 1000 * (m.inter[2].dm[1] - m.inter[1].dm[1])
+    (_, ifft) = driftcorrect(s; quality = :fft, degree = 0)
+    @test shift(ifft.model) ≈ 200 atol = 0.5
+    at0 = deepcopy(ifft.model)
+    at0.inter[2].dm .= at0.inter[1].dm
+    # the premise: the entropy prefers 0 nm
+    @test DC._compute_entropy(DC.correctdrift(s, at0), 100) <
+          DC._compute_entropy(DC.correctdrift(s, ifft.model), 100)
+    ifft.model.inter[2].dm .= ifft.model.inter[1].dm   # a model at 0 nm, continued
+    (_, icont) = driftcorrect(s, ifft; max_iterations = 2)
+    @test shift(icont.model) ≈ 200 atol = 0.5
+    @test icont.converged
+end
