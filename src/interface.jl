@@ -1585,7 +1585,8 @@ end
 
 """
 The drift-independent part of `_compute_entropy(smld, maxn)`, its value were every
-localization to coincide with its k = min(maxn, N - 1) nearest others: the mean entropy of the
+localization to coincide with its k = min(maxn, N - 1) nearest others and share their precisions
+(coincident positions with unequal precisions give an entropy above it): the mean entropy of the
 localizations' Gaussians (`_component_entropy_mean`), which correction does not change, plus
 log(N / (k + 1)). The entropy less this is the drift-dependent part,
 log(k + 1) - mean log(1 + Σ_j exp(-KL_ij)), between 0 and log(k + 1).

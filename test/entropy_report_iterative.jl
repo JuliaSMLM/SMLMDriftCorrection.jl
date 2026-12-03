@@ -38,8 +38,8 @@ end
 
 @testset "The drift-independent part of the reported entropy" begin
     # ub_entropy less _entropy_constant (mean component entropy + log(N/(k+1))) is the neighbor
-    # term, between 0 (all k neighbors coincide) and log(k+1) (none overlaps)
-    em(x, y) = Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.005, 0.005, 0.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)
+    # term, between 0 (all k neighbors coincide and share the precision) and log(k+1) (none overlaps)
+    em(x, y; σ = 0.005) = Emitter2DFit{Float64}(x, y, 1000.0, 10.0, σ, σ, 0.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)
     smld_of(e) = BasicSMLD(e, IdealCamera(1:128, 1:128, 0.1), 1, 1, Dict{String, Any}())
     k = 5
     far = smld_of([em(1.0 + 0.5i, 1.0) for i in 1:12])
@@ -47,6 +47,9 @@ end
     ub(sd) = DC._compute_entropy(sd, k)
     @test ub(far) - DC._entropy_constant(far, k) ≈ log(k + 1) atol = 1e-9
     @test ub(same) - DC._entropy_constant(same, k) ≈ 0 atol = 1e-9
+    # coincident positions with unequal precisions do not reach the constant
+    mixed = smld_of([em(1.0, 1.0; σ = iseven(i) ? 0.005 : 0.010) for i in 1:12])
+    @test ub(mixed) - DC._entropy_constant(mixed, k) > 0.01
 end
 
 @testset ":iterative progress is measured on the drift-dependent entropy" begin
