@@ -617,8 +617,8 @@ function findinter!(dm::AbstractIntraInter,
     # Determinism: each optimize() call sees a frozen KDTree. The outer loop rebuilds
     # neighbors only between optimize() calls, after the shift has moved beyond
     # rebuild_threshold. This keeps BFGS's gradient approximation consistent — the
-    # function is not mutating underneath the optimizer.
-    opt = Optim.Options(iterations=10000, g_abstol=1e-8, show_trace=false)
+    # function is not mutating underneath the optimizer. BFGS runs with Optim's default
+    # options.
     # Trigger the initial KDTree build at θ0 while allow_rebuild=true, then freeze.
     state.allow_rebuild = true
     entropy_cost(θ0)
