@@ -45,17 +45,15 @@ const DC = SMLMDriftCorrection
     # a frame range is clipped to each chunk's own frames
     @test drift_trajectory(m; frames = 331:335).frames == [331:333; 664:666; 997:1001]
 
-    # A model from before 0.2.11 has the longest chunk's count on every chunk. Continuation
-    # re-expresses its polynomials over each chunk's own frames without changing the drift at any
-    # frame (resetting the counts moved its correction before any fit; keeping them left the
-    # trajectory 1005 frames long and the chunk ends past the chunks).
+    # Continuation needs the model's per-dataset frame counts to be the input's: a model with the
+    # longest chunk's count on every chunk (as models before 0.2.11 had) is refused, naming both.
     old = deepcopy(info)
     DC._set_frame_counts!(old.model, fill(335, 3))
-    (_, i0) = driftcorrect(smld, old; max_iterations = 0)
+    @test_throws r"have \[335, 335, 335\] frames.*input's have \[333, 333, 335\]" driftcorrect(smld, old; max_iterations = 0)
+    @test_throws ArgumentError driftcorrect(smld, old; max_iterations = 0)
+    # the model's own counts continue
+    (_, i0) = driftcorrect(smld, info; max_iterations = 0)
     @test [DC._frame_count(i0.model.intra[n]) for n in 1:3] == [333, 333, 335]
-    @test all(DC.drift_at_frame(i0.model, n, f) ≈ DC.drift_at_frame(old.model, n, f)
-              for n in 1:3 for f in (1, 100, 333))
-    @test length(drift_trajectory(i0.model).frames) == 1001
 
     # A warm start takes the input's frame counts. This model seeding three registered datasets
     # of 335 frames threw a DomainError at frame 334 of the first.

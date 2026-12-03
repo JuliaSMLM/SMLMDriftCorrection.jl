@@ -323,12 +323,15 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     if model.intra[1].ndims != nDims(smld_work)
         throw(ArgumentError("Cannot continue: input and previous model have different spatial dimensions"))
     end
-    # Each dataset's polynomials span its own frames. A model from before 0.2.11 has the longest
-    # chunk's count on every chunk; its polynomials are re-expressed over each chunk's own frames
-    # without changing the drift at any frame (reinterpreting the coefficients instead moved its
-    # correction before any fit).
-    _rebase_frame_counts!(model, chunk_info === nothing ? fill(smld_work.n_frames, smld_work.n_datasets) :
-                                                          _chunk_frame_counts(chunk_info))
+    # Each dataset's polynomials span its own frames, so the model's per-dataset frame counts
+    # must be the input's (chunks of one acquisition can differ in length).
+    expected_counts = chunk_info === nothing ? fill(smld_work.n_frames, smld_work.n_datasets) :
+                                               _chunk_frame_counts(chunk_info)
+    model_counts = [_frame_count(model.intra[n]) for n in 1:model.ndatasets]
+    if model_counts != expected_counts
+        throw(ArgumentError("Cannot continue: the previous model's datasets have $(model_counts) frames, " *
+                            "but the input's have $(expected_counts); use the original frame structure and chunking settings"))
+    end
 
     # Continue with iterative refinement. The history and the iteration count describe this call:
     # they start at the model it was given, on this input and maxn, counted as the first entry as

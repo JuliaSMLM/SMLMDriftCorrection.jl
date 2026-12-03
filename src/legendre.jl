@@ -222,50 +222,12 @@ function _set_frame_counts!(model::LegendrePolynomial, counts::Vector{Int})
 end
 
 """
-    _rebase_frame_counts!(model::LegendrePolynomial, counts::Vector{Int}) -> model
+    endpoint_drift(intra::IntraLegendre)
 
-Re-express dataset `n`'s polynomials over frames `1:counts[n]` without changing the drift at
-any frame. A polynomial in the old normalized time is a polynomial of the same degree in the
-new one; its Legendre coefficients are solved exactly from `degree + 1` points, and the
-constant term (which the intra model has no place for) moves into `inter[n]`, so
-`inter[n] + intra[n](f)` is unchanged at every frame. Unlike `_set_frame_counts!`, which
-reinterprets the coefficients (right for a warm start, which only seeds a fit), this keeps a
-fitted model's correction.
-"""
-function _rebase_frame_counts!(model::LegendrePolynomial, counts::Vector{Int})
-    length(counts) == model.ndatasets ||
-        throw(DimensionMismatch("$(length(counts)) frame counts for $(model.ndatasets) datasets"))
-    tnorm(f, n) = n <= 1 ? 0.0 : 2 * (f - 1) / (n - 1) - 1
-    for n in 1:model.ndatasets, (d, p) in enumerate(model.intra[n].dm)
-        new, old, deg = counts[n], p.n_frames, p.degree
-        new == old && continue
-        drift(f) = sum((p.coefficients[k] * Pl(tnorm(f, old), k) for k in 1:deg); init = 0.0)
-        if deg == 0
-            p.n_frames = new
-        elseif new <= 1
-            model.inter[n].dm[d] += drift(1.0)
-            fill!(p.coefficients, 0.0)
-            p.n_frames = new
-        else
-            ts = range(-1.0, 1.0; length = deg + 1)
-            vals = [drift((t + 1) * (new - 1) / 2 + 1) for t in ts]
-            c = [Pl(t, k) for t in ts, k in 0:deg] \ vals
-            model.inter[n].dm[d] += c[1]
-            p.coefficients = c[2:end]
-            p.n_frames = new
-        end
-    end
-    return model
-end
-
-"""
-    endpoint_drift(intra::IntraLegendre[, n_frames::Int])
-
-Evaluate Legendre drift at the endpoint of a dataset: by default its own last frame
-(`_frame_count`), where t = +1 (t = 0 for a one-frame dataset).
+Evaluate Legendre drift at the endpoint of a dataset: its own last frame (`_frame_count`),
+where t = +1 (t = 0 for a one-frame dataset).
 """
 endpoint_drift(intra::IntraLegendre) = evaluate_drift(intra, _frame_count(intra))
-endpoint_drift(intra::IntraLegendre, n_frames::Int) = evaluate_drift(intra, n_frames)
 
 """
     startpoint_drift(intra::IntraLegendre)
