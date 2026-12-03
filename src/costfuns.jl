@@ -644,8 +644,10 @@ function costfun_entropy_inter_2D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
-    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
+    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
+    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
+    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
+    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
@@ -747,8 +749,10 @@ function costfun_entropy_inter_3D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the self term: continuous mode adds an
-    # L2 boundary penalty scaled for this cost (see CLAUDE.md, "Entropy self term").
+    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
+    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
+    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
+    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
