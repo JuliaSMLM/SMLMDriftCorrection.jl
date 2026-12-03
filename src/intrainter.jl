@@ -137,7 +137,7 @@ Two modes:
   from the reference (the one being optimized).
 - `boundary_prior=nothing`: merged-cloud path only (continuous `:iterative`).
   `(; λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
-  frames 1 and `n_frames` and the targets (either may be `nothing`), weighted λ/(2N) on the
+  the dataset's first and last frames and the targets (either may be `nothing`), weighted λ/(2N) on the
   mean cost (N = this dataset's localizations, λ = 1/σ²).
 """
 function findintra!(intra::AbstractIntraDrift,
@@ -169,8 +169,10 @@ function findintra!(intra::AbstractIntraDrift,
         σ_z = Float64[e.σ_z for e in emitters]
     end
 
+    # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
+    # chunk); the prior's end target applies at its last frame.
+    nframes = _frame_count(intra)
     # Initialize with small random values (unless warmstarted externally)
-    nframes = smld.n_frames
     if !skip_init
         initialize_random!(intra, 0.01, nframes)
     end
