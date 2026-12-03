@@ -78,6 +78,8 @@ function align_smld(smlds::Vector{<:SMLD}, config::AlignConfig)
 
     N = length(smlds)
     N >= 2 || error("align_smld requires at least 2 SMLDs, got $N")
+    config.maxn >= 1 ||
+        throw(ArgumentError("maxn must be at least 1 (neighbors per localization), got $(config.maxn)"))
 
     # Validate all have emitters
     for i in 1:N
