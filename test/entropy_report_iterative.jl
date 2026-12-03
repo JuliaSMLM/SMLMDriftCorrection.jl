@@ -121,6 +121,28 @@ end
     @test icont.converged
 end
 
+@testset "Registered :iterative keeps the intra models with the lower entropy when a pass raises it" begin
+    # Three simulated 500-frame datasets (Nmer2D, k_on 0.08) with a degree-2 drift of scale 0.035.
+    # The second pass raises the entropy. Its inter shifts stand, and its intra models are kept
+    # only if they lower the entropy at those shifts; here they do not (-0.131738 against
+    # -0.131821 for the first pass's), so the first pass's intra models are returned. The
+    # existing degree-0 test never reaches this choice, since its two intra models are equal.
+    Random.seed!(5)
+    (truth, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 3,
+            nframes = 500, framerate = 50.0, ndims = 2, zrange = [0.0, 1.0]);
+        pattern = Nmer2D(n = 4, d = 0.2),
+        molecule = GenericFluor(photons = 5000.0, k_on = 0.08, k_off = 50.0),
+        camera = IdealCamera(1:32, 1:32, 0.1))
+    Random.seed!(105)
+    drift = DC.LegendrePolynomial(truth; degree = 2, initialize = "random", rscale = 0.035)
+    s = DC.applydrift(truth, drift)
+    (_, info) = @test_logs (:info, r"raised the entropy .* intra model with the lower entropy") match_mode = :any driftcorrect(s;
+        quality = :iterative, maxn = 30, verbose = 1)
+    @test info.converged
+    @test info.entropy ≈ info.history[end] rtol = 1e-12
+    @test info.entropy ≈ -0.13182094 atol = 1e-6
+end
+
 @testset "Continuation compares each pass with its own starting entropy" begin
     s = three_datasets(0.05)
     # a :singlepass result has no history: the first continued pass is compared with the
