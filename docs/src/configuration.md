@@ -40,8 +40,8 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 For long continuous acquisitions, a single polynomial may not capture complex drift. Use `chunk_frames` or `n_chunks` to split each dataset into temporal segments, each modeled independently. Registered mode ignores both with a warning:
 
 ```julia
-# Split into ~4000-frame chunks: round(n_frames / 4000) equal chunks, each up to 1.5 times
-# as long (5999 frames stay one chunk)
+# Split into ~4000-frame chunks: round(n_frames / 4000) equal chunks, the last
+# taking the remainder (5999 frames stay one chunk)
 config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
 
 # Or specify number of chunks
@@ -152,4 +152,4 @@ config = AlignConfig(method=:entropy, maxn=100)
 (aligned, info) = align_smld(smlds, config)
 ```
 
-The entropy method regularizes toward the cross-correlation initial guess to prevent optimizer divergence. It does not apply a shift with a component over 5 μm, and warns when it finds one that overlaps the reference clearly better; `method=:fft` applies a shift of any size. Shift alignment works on both 2D and 3D data, threaded across datasets. Use `transform=:affine` for a 2D affine correction; see [`align_smld`](@ref) for requirements. `info.transforms` then holds similarity approximations from the reference to each input (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`), while `info.diagnostic` holds the exact affine coefficients and global shifts.
+The entropy method regularizes toward the cross-correlation initial guess to prevent optimizer divergence. It does not apply a shift with a component over 5 μm, and warns when the cross-correlation finds one; `method=:fft` applies a shift of any size. Shift alignment works on both 2D and 3D data, threaded across datasets. Use `transform=:affine` for a 2D affine correction; see [`align_smld`](@ref) for requirements. `info.transforms` then holds similarity approximations from the reference to each input (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`), while `info.diagnostic` holds the exact affine coefficients and global shifts.

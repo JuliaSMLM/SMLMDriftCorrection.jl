@@ -84,8 +84,8 @@ arguments; all fields have sensible defaults.
 |:------|:--------|:------------|
 | `quality` | `:singlepass` | Quality tier: `:fft`, `:singlepass`, or `:iterative` |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift |
-| `dataset_mode` | `:registered` | Inter-dataset algorithm: `:registered` (CC-primary) or `:continuous` (consecutive-chunk CC); ignored by `quality=:fft` |
-| `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, so a chunk can have up to 1.5 N frames. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning |
+| `dataset_mode` | `:registered` | Inter-dataset algorithm: `:registered` (CC-primary) or `:continuous` (consecutive-chunk CC); `quality=:fft` ignores it except that chunking needs `:continuous` |
+| `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, the last taking the remainder. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning |
 | `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames); same restriction |
 | `maxn` | `100` | Maximum neighbors for entropy calculation |
 | `max_iterations` | `10` | Iterations per attempt for `:iterative` mode (a run that has not converged is retried from its current model up to 3 times) |

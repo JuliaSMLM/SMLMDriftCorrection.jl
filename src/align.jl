@@ -28,8 +28,7 @@ allows it. Occupancy chooses the basin; within 30 nm of the winner, lower entrop
 decides among candidates without a significant site-level deficit. This guards
 against refinement wandering to a wrong minimum. It does not apply a cross-correlation
 shift with a component over 5 μm: an SMLD farther than that from the reference is left
-unaligned, with a warning where that shift overlaps the reference clearly better than the
-one returned. `method=:fft` applies a shift of any size.
+unaligned, with a warning. `method=:fft` applies a shift of any size.
 
 `transform=:affine` is 2D only (3D data throws) and ignores `method`: it always runs the
 shift-field cross-correlation method and needs about 200 localizations per tile
@@ -38,7 +37,8 @@ shift-field cross-correlation method and needs about 200 localizations per tile
 # Returns
 Tuple `(aligned_smlds, info::AlignInfo)` where:
 - `aligned_smlds`: Vector of aligned SMLDs (first is unchanged)
-- `info.shifts[i]`: translation component for `smlds[i]` (`shifts[1]` = zeros)
+- `info.shifts[i]`: shift of `smlds[i]` (`shifts[1]` = zeros); for `:affine`, the displacement at
+  its centroid
 - `info.transforms[i]`: diagnostic transform (ShiftTransform for `:shift`; a similarity
   fit `AffineTransform2D` for `:affine`, the forward transform from the reference to
   `smlds[i]`; its `tx`, `ty` are its translation at the coordinate origin, so they differ
@@ -238,9 +238,9 @@ Similarity `x' = s R(θ) x + t` (reference to target, as `AffineTransform2D` doc
 to an affine correction (target to reference) with linear part `M = I - [a b; d e]`, which for
 a pure similarity is `R(θ)' / s`. `θ` is the rotation nearest to `M'`, `s` the geometric mean
 scale, and `t` makes the similarity agree with the correction at `centroid`, the target's
-centroid, which the correction moves by `-shift`. The translation of a similarity is its
+centroid, which the correction moves to `centroid - shift`. The translation of a similarity is its
 displacement of the coordinate origin, not of the centroid: the two differ by
-`(s R(θ) - I) * centroid`, about 0.2 μm per degree of rotation 13 μm from the origin.
+`(s R(θ) - I) * (centroid - shift)`, about 0.2 μm per degree of rotation 13 μm from the origin.
 """
 function _similarity_from_correction(a, b, d, e, centroid, shift)
     m11, m12, m21, m22 = 1 - a, -b, -d, 1 - e
@@ -274,20 +274,17 @@ function _align_choose(sd, refined, θ_cc, tree, n_dims, cost)
 end
 
 """
-Warn when the cross-correlation shift `cc` of `smlds[i]`, not used for a component over 5 μm,
-overlaps the reference clearly better (`_overlap_leads`) than the shift kept: the SMLDs are
-offset by more than `method=:entropy` corrects, and the returned shift is not their offset.
+Warn that the cross-correlation shift `cc` of `smlds[i]` was not applied because a component is
+over 5 μm: the alignment then started from zero, so the shift returned (`kept`) is not that
+offset. The overlap with the reference at each shift is in the message, to judge which is right.
 """
 function _warn_dropped_align_cc(i::Int, sd::SMLD, cc::Vector{Float64}, kept::Vector{Float64}, tree, n_dims::Int)
-    in_cc = _overlap_inliers(sd, cc, tree, _CC_VERIFY_RADIUS, n_dims)
-    in_kept = _overlap_inliers(sd, kept, tree, _CC_VERIFY_RADIUS, n_dims)
-    _overlap_leads(in_cc, in_kept) || return
-    @warn("SMLMDriftCorrection: align_smld: smlds[$i]: a cross-correlation shift of " *
-          "$(round.(cc, digits=2)) μm (over 5 μm, not applied by method=:entropy) puts " *
-          "$(round(100 * mean(in_cc), digits=1))% of its localizations within " *
-          "$(round(1000 * _CC_VERIFY_RADIUS, digits=0)) nm of smlds[1], against " *
-          "$(round(100 * mean(in_kept), digits=1))% at the returned shift; it is left unaligned. " *
-          "method=:fft applies a shift of any size")
+    overlap(shift) = round(100 * _overlap_score(sd, shift, tree, _CC_VERIFY_RADIUS, n_dims), digits=1)
+    @warn("SMLMDriftCorrection: align_smld: smlds[$i]: the cross-correlation shift of " *
+          "$(round.(cc, digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
+          "It puts $(overlap(cc))% of the localizations within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of " *
+          "smlds[1]; the returned shift of $(round.(kept, digits=2)) μm, found from a start at zero, puts " *
+          "$(overlap(kept))% there. method=:fft applies a shift of any size")
     return
 end
 

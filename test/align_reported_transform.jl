@@ -55,6 +55,6 @@ end
     logger = Test.TestLogger(; min_level = Logging.Warn)
     (_, by_entropy) = with_logger(() -> align_smld([s, far]; method = :entropy), logger)
     @test abs(by_entropy.shifts[2][1]) < 5.0             # the rule itself is unchanged
-    @test count(l -> occursin("over 5 μm", string(l.message)), logger.logs) == 1
+    @test count(l -> occursin("over 5 μm, which method=:entropy does not apply", string(l.message)), logger.logs) == 1
     @test_logs min_level = Logging.Warn align_smld([s, moved(0.2)]; method = :entropy)
 end

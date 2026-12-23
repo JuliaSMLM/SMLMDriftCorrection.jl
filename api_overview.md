@@ -33,7 +33,7 @@ Configuration for drift correction. All parameters have sensible defaults.
 - `quality::Symbol = :singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`)
 - `degree::Int = 2`: Legendre polynomial degree for intra-dataset drift
 - `dataset_mode::Symbol = :registered`: Multi-dataset handling (`:registered` or `:continuous`)
-- `chunk_frames::Int = 0`: Split datasets into chunks of about N frames, `round(n_frames / N)` of them, so up to 1.5 N frames each (continuous mode; registered mode ignores it with a warning)
+- `chunk_frames::Int = 0`: Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning)
 - `n_chunks::Int = 0`: Alternative: number of chunks per dataset
 - `maxn::Int = 100`: Maximum neighbors for entropy calculation
 - `max_iterations::Int = 10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
@@ -101,7 +101,7 @@ struct AlignInfo <: AbstractSMLMInfo
 Output metadata from `align_smld`.
 
 **Fields:**
-- `shifts::Vector{Vector{Float64}}`: Translation component for each SMLD (shifts[1] = zeros)
+- `shifts::Vector{Vector{Float64}}`: Shift of each SMLD (shifts[1] = zeros); for `:affine`, the displacement at its centroid
 - `transforms::Vector{<:AbstractAlignTransform}`: Shift transforms, or best-fit `AffineTransform2D` similarity approximations of the general affine corrections (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`)
 - `elapsed_s::Float64`: Wall time in seconds
 - `method::Symbol`: Method used (`:entropy` or `:fft`)

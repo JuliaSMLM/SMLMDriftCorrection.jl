@@ -18,8 +18,8 @@ entropy-based cost function and adaptive KDTree neighbor building.
     - `:registered`: datasets are independent acquisitions (CC-primary inter alignment)
     - `:continuous`: one acquisition split into files or chunks (consecutive-chunk CC)
 - `chunk_frames=0`: For continuous mode, split each dataset into chunks of about this many frames:
-  `round(n_frames / chunk_frames)` equal chunks (the last takes the remainder), so a chunk can
-  have up to 1.5 times as many. Registered mode ignores it with a warning
+  `round(n_frames / chunk_frames)` equal chunks, the last taking the remainder (5999 frames
+  with `chunk_frames=4000` stay one chunk). Registered mode ignores it with a warning
 - `n_chunks=0`: Alternative to chunk_frames - specify number of chunks per dataset
 - `maxn=100`: Maximum number of neighbors for entropy calculation
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
@@ -127,8 +127,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     # Chunking applies to continuous mode only
     if dataset_mode != :continuous && (chunk_frames > 0 || n_chunks > 0)
         @warn("SMLMDriftCorrection: chunk_frames=$chunk_frames, n_chunks=$n_chunks ignored: " *
-              "chunking requires dataset_mode=:continuous (got :$dataset_mode), so each dataset is " *
-              "fit with one polynomial")
+              "chunking requires dataset_mode=:continuous (got :$dataset_mode)")
     end
     chunk_info = nothing
     smld_work = smld

@@ -21,9 +21,17 @@ const SETTINGS_SMLD = simulate(StaticSMLMConfig(4.0, 0.13, 50, 4, 1000, 50.0, 2,
     @test info.model.ndatasets == 8
 end
 
-@testset "auto_roi holds the localizations every dataset needs" begin
+@testset "auto_roi region is sized for all datasets together" begin
     per_dataset = DC.calculate_n_locs_required(1000; degree = 2, safety_factor = 0.5)
     (_, info) = driftcorrect(SETTINGS_SMLD; quality = :fft, auto_roi = true, roi_safety_factor = 0.5)
     @test info.roi_indices !== nothing
     @test length(info.roi_indices) >= 4 * per_dataset
+end
+
+@testset "auto_roi region search reaches past a quarter of the field" begin
+    n = length(SETTINGS_SMLD.emitters)
+    for share in (0.35, 0.5)
+        found = length(DC.find_dense_roi(SETTINGS_SMLD, round(Int, share * n)))
+        @test share * n <= found < (share + 0.15) * n   # was every localization of the field
+    end
 end

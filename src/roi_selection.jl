@@ -119,7 +119,7 @@ function find_dense_roi(smld::SMLD, n_locs_target::Int; bin_size::Float64 = 1.0)
     # Search for smallest window with enough localizations
     # Start with small windows, grow until we find one with enough
     found = false
-    for window_size in 1:max(nx, ny)
+    for window_size in 1:(nx + ny - 1)   # up to the whole grid, which holds every localization
         if found
             break
         end
@@ -143,11 +143,6 @@ function find_dense_roi(smld::SMLD, n_locs_target::Int; bin_size::Float64 = 1.0)
                 end
             end
         end
-    end
-
-    # If no window found (shouldn't happen), return all
-    if best_roi === nothing
-        return collect(1:n_locs)
     end
 
     # Convert bin indices to spatial coordinates

@@ -204,8 +204,8 @@ from the coordinate data.
 histbinsize is the size of the bins of each coordinate in the same units.
 """
 function histimage2D(x::AbstractVector{T}, y::AbstractVector{T};
-    ROI::AbstractVector{T}=[-1.0],
-    histbinsize::Union{AbstractVector{T}, T}=1.0
+    ROI::AbstractVector{T}=T[-1.0],
+    histbinsize::Union{AbstractVector{T}, T}=one(T)
 ) where {T<:Real}
     if size(ROI, 1) == 4 && ROI != T[-1.0]
         x_min = ROI[1]
@@ -248,8 +248,8 @@ function histimage2D(x::AbstractVector{T}, y::AbstractVector{T};
 end
 
 function histimage2D(x::AbstractMatrix{T}, y::AbstractMatrix{T};
-    ROI::AbstractVector{T}=[-1.0],
-    histbinsize::Union{AbstractVector{T}, T}=1.0
+    ROI::AbstractVector{T}=T[-1.0],
+    histbinsize::Union{AbstractVector{T}, T}=one(T)
 ) where {T<:Real}
     histimage2D(x[:], y[:]; ROI=ROI, histbinsize=histbinsize)
 end
@@ -264,8 +264,8 @@ histbinsize is the size of the bins of each coordinate in the same units.
 """
 function histimage3D(x::AbstractVector{T}, y::AbstractVector{T},
     z::AbstractVector{T};
-    ROI::AbstractVector{T}=[-1.0],
-    histbinsize::Union{AbstractVector{T}, T}=1.0
+    ROI::AbstractVector{T}=T[-1.0],
+    histbinsize::Union{AbstractVector{T}, T}=one(T)
 ) where {T<:Real}
     if size(ROI, 1) == 6
         x_min = ROI[1]
@@ -318,8 +318,8 @@ end
 
 function histimage3D(x::AbstractMatrix{T}, y::AbstractMatrix{T},
     z::AbstractMatrix{T};
-    ROI::AbstractVector{T}=[-1.0],
-    histbinsize::Union{AbstractVector{T}, T}=1.0
+    ROI::AbstractVector{T}=T[-1.0],
+    histbinsize::Union{AbstractVector{T}, T}=one(T)
 ) where {T<:Real}
     histimage3D(x[:], y[:], z[:]; ROI=ROI, histbinsize=histbinsize)
 end
@@ -349,8 +349,8 @@ end
 Compute the cross-correlation between two 3D images with zero-padding.
 
 Zero-padding to 2x size eliminates cyclic wrap-around artifacts. Computed in single
-precision: the padded arrays hold billions of voxels on a full field at 20 nm bins, and
-histogram counts are far above its rounding.
+precision, since the padded arrays hold billions of voxels on a full field at 20 nm bins; the
+correlation of integer images (histograms) is rounded to the integers it is made of.
 """
 function crosscorr3D(im1::AbstractArray{T}, im2::AbstractArray{T}
 ) where {T<:Real}
@@ -363,6 +363,7 @@ function crosscorr3D(im1::AbstractArray{T}, im2::AbstractArray{T}
 
     # Compute the cross-correlation
     cc = _ccorr_or_stop(im1_pad, im2_pad, [1, 2, 3]; centered=true)
+    T <: Integer && (cc .= round.(cc))
     return cc
 end
 
@@ -393,11 +394,11 @@ end
 """
 Histogram ROI shared by two SMLDs for cross-correlation, in the coordinate type `T`
 (Float32 emitters need a Float32 ROI; `histimage2D/3D` take one `T` for coordinates,
-ROI and bin size). x/y: the camera field. z (3D): the z range of *both* SMLDs, out to
-multiples of the bin size and padded by three bins on each side. The padding keeps
-localizations on the lower bound, which `histimage3D`'s 1-based binning drops, and leaves the
-peak fit its window when the stack is one plane thin. Rounding out to whole μm instead
-doubled the depth, and so the memory, of a 1 μm stack centered on zero.
+ROI and bin size). x/y: the camera field. z (3D): the z range of *both* SMLDs, padded by at
+least two bins on each side, on bin edges counted from the whole μm below the data. The
+padding keeps localizations on the lower bound, which `histimage3D`'s 1-based binning drops,
+and leaves the peak fit its window when the stack is one plane thin. The depth follows the
+data because rounding it out to whole μm doubled the memory of a 1 μm stack centered on zero.
 """
 function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbinsize) where {T}
     cam = smld1.camera
@@ -405,9 +406,11 @@ function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbi
                             cam.pixel_edges_y[1], cam.pixel_edges_y[end]]
     zmin = min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters))
     zmax = max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters))
+    edge = floor(zmin) - histbinsize
+    lo = edge + (floor((zmin - edge) / histbinsize) - 3) * histbinsize
+    hi = edge + (ceil((zmax - edge) / histbinsize) + 3) * histbinsize
     return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
-             cam.pixel_edges_y[1], cam.pixel_edges_y[end],
-             (floor(zmin / histbinsize) - 3) * histbinsize, (ceil(zmax / histbinsize) + 3) * histbinsize]
+             cam.pixel_edges_y[1], cam.pixel_edges_y[end], lo, hi]
 end
 
 """
@@ -899,9 +902,10 @@ function _logpolar_transform(mag::Matrix{T}, n_angles::Int, n_radii::Int;
         sinθ = sin(θ)
         for ri in 1:n_radii
             r = exp(log_r_min + (ri - 1) * (log_r_max - log_r_min) / (n_radii - 1))
-            # Sample point in centered spectrum
-            fy = cy + r * cosθ
-            fx = cx + r * sinθ
+            # Sample point in the centered spectrum. `r` counts frequency steps of the
+            # shorter side; the longer side's steps are finer in proportion.
+            fy = cy + r * cosθ * nr / min(nr, nc)
+            fx = cx + r * sinθ * nc / min(nr, nc)
 
             # Bilinear interpolation
             iy = floor(Int, fy)
@@ -946,7 +950,7 @@ SMLDs using the Fourier-Mellin approach:
 2. FFT → magnitude spectra (translation-invariant)
 3. Log-polar reprojection of magnitude spectra
 4. Cross-correlate log-polar images → rotation and scale
-5. De-rotate/de-scale dataset2, cross-correlate → translation
+5. Translation from the two centroids, given the rotation and scale
 
 Returns an `AffineTransform2D(θ, scale, tx, ty)`.
 
@@ -1002,14 +1006,8 @@ function find_affine_fft(smld1::S, smld2::S;
     max_angle_px = round(Int, max_rotation / (360.0 / n_angles))
     cc_mid1 = size(cc_lp, 1) ÷ 2 + 1
     cc_mid2 = size(cc_lp, 2) ÷ 2 + 1
-    # Zero out rows outside ±max_rotation (angle is row axis)
-    for i in 1:size(cc_lp, 1)
-        if abs(i - cc_mid1) > max_angle_px
-            cc_lp[i, :] .= 0.0
-        end
-    end
-
-    peak_idx = argmax(cc_lp)
+    rows = max(1, cc_mid1 - max_angle_px):min(size(cc_lp, 1), cc_mid1 + max_angle_px)
+    peak_idx = argmax(view(cc_lp, rows, :)) + CartesianIndex(first(rows) - 1, 0)
     # The peak is one or two bins wide on a sloping background; a wide window fit is pulled
     # off it by about a bin (1 degree).
     peak_i, peak_j = subpixel_3pt_2d(cc_lp, peak_idx)
