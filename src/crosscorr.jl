@@ -251,7 +251,7 @@ function histimage2D(x::AbstractMatrix{T}, y::AbstractMatrix{T};
     ROI::AbstractVector{T}=[-1.0],
     histbinsize::Union{AbstractVector{T}, T}=1.0
 ) where {T<:Real}
-    histimage(x[:], y[:]; ROI=ROI, histbinsize=histbinsize)
+    histimage2D(x[:], y[:]; ROI=ROI, histbinsize=histbinsize)
 end
 
 """
@@ -348,14 +348,16 @@ end
 """
 Compute the cross-correlation between two 3D images with zero-padding.
 
-Zero-padding to 2x size eliminates cyclic wrap-around artifacts.
+Zero-padding to 2x size eliminates cyclic wrap-around artifacts. Computed in single
+precision: the padded arrays hold billions of voxels on a full field at 20 nm bins, and
+histogram counts are far above its rounding.
 """
 function crosscorr3D(im1::AbstractArray{T}, im2::AbstractArray{T}
 ) where {T<:Real}
     # Zero-pad to 2x size to eliminate cyclic artifacts
     sz1, sz2, sz3 = size(im1)
-    im1_pad = zeros(T, 2*sz1, 2*sz2, 2*sz3)
-    im2_pad = zeros(T, 2*sz1, 2*sz2, 2*sz3)
+    im1_pad = zeros(Float32, 2*sz1, 2*sz2, 2*sz3)
+    im2_pad = zeros(Float32, 2*sz1, 2*sz2, 2*sz3)
     im1_pad[1:sz1, 1:sz2, 1:sz3] .= im1
     im2_pad[1:sz1, 1:sz2, 1:sz3] .= im2
 
@@ -391,20 +393,21 @@ end
 """
 Histogram ROI shared by two SMLDs for cross-correlation, in the coordinate type `T`
 (Float32 emitters need a Float32 ROI; `histimage2D/3D` take one `T` for coordinates,
-ROI and bin size). x/y: the camera field. z (3D): the floor/ceil of the z range of
-*both* SMLDs, padded by one bin on each side. Rounding smld1's range alone collapsed a
-stack thinner than ~1 μm to a zero-depth histogram (FFTW plan error), and the padding
-keeps localizations on the lower bound, which `histimage3D`'s 1-based binning drops.
+ROI and bin size). x/y: the camera field. z (3D): the z range of *both* SMLDs, out to
+multiples of the bin size and padded by three bins on each side. The padding keeps
+localizations on the lower bound, which `histimage3D`'s 1-based binning drops, and leaves the
+peak fit its window when the stack is one plane thin. Rounding out to whole μm instead
+doubled the depth, and so the memory, of a 1 μm stack centered on zero.
 """
 function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbinsize) where {T}
     cam = smld1.camera
     n_dims == 2 && return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
                             cam.pixel_edges_y[1], cam.pixel_edges_y[end]]
-    zmin = floor(min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters)))
-    zmax = ceil(max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters)))
+    zmin = min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters))
+    zmax = max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters))
     return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
              cam.pixel_edges_y[1], cam.pixel_edges_y[end],
-             zmin - histbinsize, zmax + histbinsize]
+             (floor(zmin / histbinsize) - 3) * histbinsize, (ceil(zmax / histbinsize) + 3) * histbinsize]
 end
 
 """
@@ -1007,14 +1010,17 @@ function find_affine_fft(smld1::S, smld2::S;
     end
 
     peak_idx = argmax(cc_lp)
-    peak_i, peak_j = gaussian_subpixel_2d(cc_lp, peak_idx; halfwidth=3)
+    # The peak is one or two bins wide on a sloping background; a wide window fit is pulled
+    # off it by about a bin (1 degree).
+    peak_i, peak_j = subpixel_3pt_2d(cc_lp, peak_idx)
 
     # Convert peak to rotation and scale
     Δangle_px = cc_mid1 - peak_i
     Δlogr_px = cc_mid2 - peak_j
 
-    # CC convention: peak offset = negative of the transform angle (same as shift CC)
-    θ_recovered = -Δangle_px * (2π / n_angles)
+    # center - peak is the displacement of smld2's spectrum relative to smld1's, as in
+    # `findshift`; a spectrum rotates with its image, so this is the rotation itself
+    θ_recovered = Δangle_px * (2π / n_angles)
 
     # Scale from log-radius shift
     nr, nc = size(mag1)

@@ -42,7 +42,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + drift corr
 | `quality` | `:singlepass` | Quality tier (`:fft`, `:singlepass`, `:iterative`) |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift |
 | `dataset_mode` | `:registered` | Multi-dataset handling (`:registered` or `:continuous`) |
-| `chunk_frames` | `0` | Split datasets into chunks of N frames (continuous mode) |
+| `chunk_frames` | `0` | Split datasets into chunks of about N frames, up to 1.5 N (continuous mode; registered mode ignores it with a warning) |
 | `n_chunks` | `0` | Alternative: number of chunks per dataset |
 | `maxn` | `100` | Maximum neighbors for entropy calculation |
 | `max_iterations` | `10` | Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times |
@@ -93,7 +93,7 @@ The Legendre polynomial basis provides better optimization conditioning than sta
 
 ## Aligning Independent SMLDs
 
-`align_smld` aligns a vector of independent SMLD structures to a common reference (the first) using rigid shifts (or, in 2D, an affine transform). Use case: aligning separate acquisitions or multi-color channels that image the same FOV.
+`align_smld` aligns a vector of independent SMLD structures to a common reference (the first) using rigid shifts (or, in 2D, an affine transform). `method=:entropy` does not apply a shift with a component over 5 μm and warns when it finds one; `method=:fft` applies any. Use case: aligning separate acquisitions or multi-color channels that image the same FOV.
 
 ```julia
 using SMLMDriftCorrection
@@ -123,8 +123,8 @@ Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Sh
 | Alignment output | Description |
 |------------------|-------------|
 | `aligned` | Aligned SMLDs (the first is unchanged) |
-| `info.shifts` | Translation component for each SMLD |
-| `info.transforms` | Shift transforms, or similarity approximations of the affine corrections |
+| `info.shifts` | Shift of each SMLD (for `:affine`, the displacement at its centroid) |
+| `info.transforms` | Shift transforms, or similarity approximations of the affine corrections (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`) |
 | `info.diagnostic` | Exact affine coefficients and global shifts for `:affine`; `nothing` for `:shift` |
 
 ## Utility Functions

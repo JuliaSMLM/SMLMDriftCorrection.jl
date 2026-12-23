@@ -4,7 +4,8 @@
 """
     calculate_n_locs_required(n_frames; kwargs...) -> Int
 
-Calculate minimum number of localizations needed for accurate drift estimation.
+Calculate minimum number of localizations needed for accurate drift estimation of one
+dataset (one set of polynomials). `driftcorrect` multiplies it by the number of datasets.
 
 The formula accounts for:
 - Polynomial degree (more coefficients = more data needed)

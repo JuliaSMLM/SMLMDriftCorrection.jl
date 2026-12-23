@@ -30,6 +30,10 @@ end
 Parameters: [θ_rot, scale, tx, ty]
 Transform: [x'; y'] = s * R(θ) * [x; y] + [tx; ty]
 
+From `align_smld`, `[x; y]` is a position in the reference and `[x'; y']` the same position in
+the aligned SMLD's input. `tx`, `ty` are the translation of the coordinate origin, not the
+displacement of the localizations (`info.shifts[i]`).
+
 !!! note "align_smld(..., transform=:affine) stores an approximation"
     `align_smld` with `transform=:affine` applies a **general** 2D affine
     correction recovered from a grid of local CC shifts (independent x/y
@@ -81,8 +85,8 @@ arguments; all fields have sensible defaults.
 | `quality` | `:singlepass` | Quality tier: `:fft`, `:singlepass`, or `:iterative` |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift |
 | `dataset_mode` | `:registered` | Inter-dataset algorithm: `:registered` (CC-primary) or `:continuous` (consecutive-chunk CC); ignored by `quality=:fft` |
-| `chunk_frames` | `0` | Split datasets into chunks of N frames (0 = no chunking) |
-| `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames) |
+| `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, so a chunk can have up to 1.5 N frames. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning |
+| `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames); same restriction |
 | `maxn` | `100` | Maximum neighbors for entropy calculation |
 | `max_iterations` | `10` | Iterations per attempt for `:iterative` mode (a run that has not converged is retried from its current model up to 3 times) |
 | `convergence_tol` | `0.001` | Convergence tolerance in μm for `:iterative` mode |

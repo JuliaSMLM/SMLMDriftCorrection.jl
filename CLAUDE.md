@@ -85,7 +85,7 @@ AlignInfo <: AbstractSMLMInfo (output struct with shifts, transforms, timing)
 - `costfuns.jl`: `NeighborState`, adaptive entropy cost functions
 - `cost_entropy.jl`: Entropy calculations (KL divergence, `entropy_HD`, `ub_entropy`)
 - `utilities.jl`: `filter_emitters()`, `chunk_smld()`, `drift_trajectory()`
-- `crosscorr.jl`: Cross-correlation helpers (`findshift` with optional `maxcount` bin cap, `histimage2D`, `crosscorr2D`; `_shared_cc_roi` builds the histogram ROI: camera field in x/y, floor/ceil of both SMLDs' z range padded by one bin in 3D)
+- `crosscorr.jl`: Cross-correlation helpers (`findshift` with optional `maxcount` bin cap, `histimage2D`, `crosscorr2D`; `_shared_cc_roi` builds the histogram ROI: camera field in x/y, both SMLDs' z range padded by three bins in 3D; 3D correlations run in single precision)
 - `roi_selection.jl`: Auto-ROI subsampling (`calculate_n_locs_required`, `find_dense_roi`)
 - `affine.jl`: Affine (similarity) transform functions: `apply_affine_2d/3d`, `correct_affine_2d/3d`, `apply_affine_transform!`
 - `align.jl`: `align_smld()` for alignment of independent SMLDs (shift or affine transform)
@@ -210,7 +210,7 @@ info.shifts  # shift applied to each SMLD
 # Affine alignment (rotation + scale + translation)
 (aligned, info) = align_smld(smlds; transform=:affine)
 info.transforms[2]  # AffineTransform2D(θ, scale, tx, ty)
-info.shifts[2]      # translation component [tx, ty]
+info.shifts[2]      # displacement at the centroid (tx, ty are the translation at the origin)
 
 # Config struct form
 config = AlignConfig(method=:entropy, transform=:affine, maxn=100)
@@ -232,7 +232,7 @@ smld_roi = filter_emitters(smld, mask)
 - `degree=2`: Polynomial degree for intra-dataset drift
 - `maxn=100`: Maximum neighbors for entropy calculation
 - `dataset_mode=:registered`: How to handle multi-dataset alignment
-- `chunk_frames` / `n_chunks`: Chunking for continuous mode
+- `chunk_frames` / `n_chunks`: Chunking for continuous mode (registered mode ignores them with a warning)
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode (a non-converged run is retried from its current model up to 3 times)
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
 - `warm_start=nothing`: Previous model for warm starting optimization
