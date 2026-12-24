@@ -1,6 +1,6 @@
 # Several settings on one long simulated acquisition whose drift is known: the setting kept must
 # be the one with the smallest true error, and the plotted curve must be the drift subtracted.
-using Test, SMLMDriftCorrection, SMLMSim, Random, Statistics
+using Test, SMLMDriftCorrection, SMLMSim, Random
 
 const DC = SMLMDriftCorrection
 
@@ -22,7 +22,8 @@ for e in smld_drifted.emitters
 end
 frames = [e.frame for e in smld_drifted.emitters]
 subtracted(c, f) = [getfield(a, f) - getfield(b, f) for (a, b) in zip(smld_drifted.emitters, c.emitters)]
-rms_error(c) = 1000 * hypot(std(subtracted(c, :x) .- dx[frames]), std(subtracted(c, :y) .- dy[frames]))
+spread(v) = sqrt(sum(abs2, v .- sum(v) / length(v)) / length(v))   # a constant offset is no error
+rms_error(c) = 1000 * hypot(spread(subtracted(c, :x) .- dx[frames]), spread(subtracted(c, :y) .- dy[frames]))
 
 configs = [DriftConfig(; dataset_mode = :continuous, degree, chunk_frames)
            for (degree, chunk_frames) in [(3, 2500), (2, 0), (2, 4000)]]
