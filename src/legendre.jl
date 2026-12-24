@@ -105,7 +105,7 @@ end
 """
 Convert coefficient vector (θ) to Legendre intra-dataset polynomials.
 """
-function theta2intra!(p::IntraLegendre, θ::Vector{<:Real})
+function theta2intra!(p::IntraLegendre, θ::AbstractVecOrMat{<:Real})
     n_coeffs = p.dm[1].degree
     for ii = 1:p.ndims, jj = 1:n_coeffs
         p.dm[ii].coefficients[jj] = θ[jj + (ii - 1) * n_coeffs]
@@ -182,6 +182,11 @@ function evaluate_at_frame(p::LegendrePoly1D, frame::Int)
         val += p.coefficients[nn] * Pl(t, nn)
     end
     return val
+end
+
+"The polynomials P_1 to P_degree of a drift model at each of `frames`, polynomials × frames."
+function _legendre_basis(p::LegendrePoly1D, frames)
+    return Float64[Pl(normalize_frame(f, p.n_frames), b) for b in 1:p.degree, f in frames]
 end
 
 """

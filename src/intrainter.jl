@@ -91,35 +91,46 @@ function correctdrift!(smld::SMLD, shift::Vector{Float64})
     end
 end
 
-# Widths (μm) added in quadrature to each localization's σ for the coarse-to-fine stages of the
+# Widths (μm) added in quadrature to each localization's σ for the coarse stages of the
 # per-dataset intra fit (findintra!). Measured on the dense simulated
 # fixture of test/long/extended.jl: degree-2 drifts of 230-290 nm RMSD are captured from the
 # zero start (the measured-σ fit alone left 100-210 nm).
 const _INTRA_COARSE_SIGMAS = (0.16, 0.08, 0.04)
 
+"Distance (μm) between two drifts below which two fits have reached the same minimum."
+const _SAME_FIT = 1.0e-4
+
+"Positions and precisions (μm) of `emitters` as matrices, axes × localizations."
+function _coordinates(emitters, n_dims::Int)
+    x = Matrix{Float64}(undef, n_dims, length(emitters))
+    σ = similar(x)
+    for (i, e) in enumerate(emitters)
+        x[1, i], x[2, i] = e.x, e.y
+        σ[1, i], σ[2, i] = e.σ_x, e.σ_y
+        if n_dims == 3
+            x[3, i], σ[3, i] = e.z, e.σ_z
+        end
+    end
+    return x, σ
+end
+
 """
     findintra!(intra, smld, dataset, maxn; skip_init=false, ref_coords=nothing, boundary_prior=nothing)
 
-Find and correct intra-dataset drift using entropy minimization with
-adaptive KDTree neighbor rebuilding.
+Find intra-dataset drift by entropy minimization: BFGS with exact derivatives on the cost of
+`NeighborSum`, which includes each localization's own term (`_logsumexp_self`).
 
-Each `optimize(...)` call sees a frozen KDTree, so the objective is deterministic
-for Nelder-Mead. Neighbors are found again at the start of each candidate fit, each coarse
-stage and each candidate's final scoring, and in the outer loop of a fit when the drift
-polynomial has moved by more than `rebuild_threshold` (μm) since the last rebuild.
-Rebuild gating uses drift **vectors** at test frames `[1, mid, end]` (see
-`drift_vecs!` / `max_drift_vec_delta` in costfuns.jl), so direction/sign changes
-at the same magnitude still trigger a rebuild.
-
-The cost is the entropy bound with each localization's own term in its neighbor sum
-(`_logsumexp_self`).
+Each minimization sees fixed neighbors, so its cost is one smooth function. Neighbors are found at the
+start of each fit and at each end that is scored, and again within a fit when the drift has moved by
+more than `_REBUILD_THRESHOLD` since they were found: the largest distance between the two drift
+vectors at the first, middle and last frames, so a change of direction at the same magnitude counts.
 
 Two modes:
 - **Per-dataset** (default): Neighbors come from this dataset only. Correct for
-  iteration 1 when inter is not yet populated. Two candidates are fitted from the
-  starting model, the measured-σ fit and a coarse-to-fine fit (σ widened in quadrature by
-  `_INTRA_COARSE_SIGMAS`, then the measured σ), and the one with the lower measured-σ cost,
-  with neighbors found at each, is kept.
+  iteration 1 when inter is not yet populated. The measured-σ fit starts from the starting
+  model and from the end of each of the coarse stages (σ widened in quadrature by
+  `_INTRA_COARSE_SIGMAS`, widest first), and the end with the lowest measured-σ cost, with
+  neighbors found at each, is kept.
 - **Merged-cloud** (when `ref_coords` is passed): Neighbors come from the combined
   cloud of this dataset + all other (already-corrected) datasets. Used for
   iteration 2+ to anchor intra against the same structural scaffold that
@@ -128,13 +139,10 @@ Two modes:
 
 # Keyword Arguments
 - `skip_init=false`: keep the coefficients `intra` holds (warm-started externally) instead of starting at zero
-- `ref_coords=nothing`: `NamedTuple` with full-array handoff (one allocation
-  per caller, no per-dataset copies).
-    - 2D: `(x_all, y_all, σ_x_all, σ_y_all, ds_all, exclude_dataset)`
-    - 3D: `(x_all, y_all, z_all, σ_x_all, σ_y_all, σ_z_all, ds_all, exclude_dataset)`
-  All coordinate arrays are fully-corrected in the common frame; `ds_all` is
-  the dataset id per element; `exclude_dataset` is the dataset to *exclude*
-  from the reference (the one being optimized).
+- `ref_coords=nothing`: `(; x_all, σ_all, ds_all, exclude_dataset)`: positions and precisions of all
+  localizations (axes × localizations, positions fully corrected in the common frame), the dataset of
+  each, and the dataset to leave out of the reference (the one being fitted). One set of arrays serves
+  all threads.
 - `boundary_prior=nothing`: merged-cloud path only (continuous `:iterative`).
   `(; λ, start_target, end_target)`: a Gaussian prior on the gaps between the polynomial at
   the dataset's first and last frames and the targets (either may be `nothing`), weighted λ/(2N) on the
@@ -158,209 +166,63 @@ function findintra!(intra::AbstractIntraDrift,
         end
     end
 
-    idx = [e.dataset for e in smld.emitters] .== dataset
-    emitters = smld.emitters[idx]
+    emitters = filter(e -> e.dataset == dataset, smld.emitters)
     N = length(emitters)
 
     # Guard against degenerate per-dataset subsets (empty, or too few points for KNN)
-    if N < 2
-        return
-    end
+    N < 2 && return
 
-    # Extract vectors directly
-    x = Float64[e.x for e in emitters]
-    y = Float64[e.y for e in emitters]
-    σ_x = Float64[e.σ_x for e in emitters]
-    σ_y = Float64[e.σ_y for e in emitters]
-    framenum = Int[e.frame for e in emitters]
+    # Parameters per axis × axes. Degree 0: the intra model has no free parameters (no P_0 term),
+    # so there is nothing to fit.
+    θ = Matrix(reshape(intra2theta(intra), :, intra.ndims))
+    isempty(θ) && return
 
-    if intra.ndims == 3
-        z = Float64[e.z for e in emitters]
-        σ_z = Float64[e.σ_z for e in emitters]
-    end
-
+    x, σ = _coordinates(emitters, intra.ndims)
+    Φ = _legendre_basis(intra.dm[1], [e.frame for e in emitters])
     # This dataset's frames (a chunk can be shorter than the SMLD's n_frames, the longest
     # chunk); the prior's end target applies at its last frame.
     nframes = _frame_count(intra)
-    # Convert to parameter vector for optimization
-    θ0 = Float64.(intra2theta(intra))
-
-    # Degree 0: the intra model has no free parameters (no P_0 term), so there is nothing to
-    # fit. Optim 1.0's Nelder-Mead indexes out of bounds on an empty vector.
-    isempty(θ0) && return
-
-    # Pre-allocate work arrays
-    x_work = similar(x)
-    y_work = similar(y)
-    z_work = intra.ndims == 3 ? similar(z) : Float64[]
-
-    rebuild_threshold = 0.1  # μm (100 nm) — rebuild when drift changes significantly
+    Φ_test = _legendre_basis(intra.dm[1], (1, max(1, nframes ÷ 2), nframes))
 
     if ref_coords === nothing
-        # -------- per-dataset adaptive path (iteration 1 / no ref) --------
-        k = min(maxn, N - 1)
-        state = NeighborState(N, k, rebuild_threshold, intra.ndims)
+        # -------- per-dataset path (iteration 1 / no ref) --------
+        q = NeighborSum(x, σ, Φ, maxn; own = true, Φ_test)
 
-        myfun = if intra.ndims == 2
-            θ -> costfun_entropy_intra_2D_adaptive(θ, x, y, σ_x, σ_y, framenum, maxn, intra,
-                                                   state, nframes; x_work=x_work, y_work=y_work)
-        else
-            θ -> costfun_entropy_intra_3D_adaptive(θ, x, y, z, σ_x, σ_y, σ_z, framenum, maxn, intra,
-                                                   state, nframes;
-                                                   x_work=x_work, y_work=y_work, z_work=z_work)
-        end
-
-        state.allow_rebuild = false
-        # Optim's Nelder-Mead stops on g_abstol (the spread of the simplex's function values) only.
-        opt = Optim.Options(iterations=10000, show_trace=false)
-
-        # neighbors of the positions corrected by the current model
-        rebuild_neighbors! = function ()
-            @inbounds for i in 1:N
-                x_work[i] = correctdrift(x[i], framenum[i], intra.dm[1])
-                y_work[i] = correctdrift(y[i], framenum[i], intra.dm[2])
-            end
-            if intra.ndims == 2
-                build_neighbors!(state, x_work, y_work)
-            else
-                @inbounds for i in 1:N
-                    z_work[i] = correctdrift(z[i], framenum[i], intra.dm[3])
-                end
-                build_neighbors!(state, x_work, y_work, z_work)
-            end
-        end
-
-        # Fit at the measured σ from θ: frozen neighbors per optimize, rebuilt between passes
-        # when the drift has moved more than the rebuild threshold.
-        fit_measured = function (θ)
-            theta2intra!(intra, θ)
-            rebuild_neighbors!()
-            drift_vecs!(state.last_drift_vecs, intra, nframes)
-            for _ in 1:3
-                θ = Optim.minimizer(optimize(myfun, θ, opt))
-                theta2intra!(intra, θ)
-                drift_vecs!(state.current_drift_vecs, intra, nframes)
-                max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) <
-                    state.rebuild_threshold && break
-                rebuild_neighbors!()
-                state.last_drift_vecs .= state.current_drift_vecs
-            end
-            return θ
-        end
-
-        # the measured-σ cost at θ with neighbors built there
-        fresh_cost = function (θ)
-            theta2intra!(intra, θ)
-            rebuild_neighbors!()
-            return myfun(θ)
-        end
-
-        # Two candidates, both from the incoming model, compared on the measured-σ cost with
-        # fresh neighbors; the lower wins, a tie keeps the first.
-        # (1) The measured-σ fit alone.
-        # (2) Coarse to fine: one fit per width in _INTRA_COARSE_SIGMAS, with each localization's
-        #     σ widened by it in quadrature, then the measured-σ fit. The self term bounds each
-        #     localization's term, so a partner more than a few σ away (spread apart by a large
-        #     drift) adds almost no gradient at the measured σ; at a widened σ it still does.
+        # On few localizations the cost has several minima, so the measured-σ fit is run from
+        # several starts: the incoming model, and the end of each coarse stage, one after another
+        # from the widest. A stage fits with every σ widened in quadrature by its width. The self
+        # term bounds each localization's term, so a partner more than a few σ away (spread apart
+        # by a large drift) adds almost no gradient at the measured σ; at a widened σ it still does.
         # The coarse stages can also merge different nearby sites that are active at different
-        # times into a drift that is not there; the comparison keeps the measured-σ fit when the
+        # times into a drift that is not there; the fit from the incoming model is kept when the
         # measured-σ cost prefers it, and not when the merge also lowers that cost.
-        θ_in = copy(θ0)
-        θ_measured = fit_measured(θ_in)
-        θ = θ_in
-        theta2intra!(intra, θ)
-        for s in _INTRA_COARSE_SIGMAS
-            rebuild_neighbors!()
-            σ_x_c = sqrt.(σ_x .^ 2 .+ s^2)
-            σ_y_c = sqrt.(σ_y .^ 2 .+ s^2)
-            fc = if intra.ndims == 2
-                θc -> costfun_entropy_intra_2D_adaptive(θc, x, y, σ_x_c, σ_y_c, framenum, maxn, intra,
-                                                        state, nframes; x_work=x_work, y_work=y_work)
-            else
-                σ_z_c = sqrt.(σ_z .^ 2 .+ s^2)
-                θc -> costfun_entropy_intra_3D_adaptive(θc, x, y, z, σ_x_c, σ_y_c, σ_z_c, framenum, maxn,
-                                                        intra, state, nframes;
-                                                        x_work=x_work, y_work=y_work, z_work=z_work)
-            end
-            θ = Optim.minimizer(optimize(fc, θ, opt))
-            theta2intra!(intra, θ)
+        ends = [fit_drift(q, θ)]
+        θ_coarse = θ
+        for width in _INTRA_COARSE_SIGMAS
+            widen!(q, width)
+            find_neighbors!(q, θ_coarse)
+            θ_coarse = minimize_cost(q, θ_coarse)
+            widen!(q, 0.0)
+            θ_end = fit_drift(q, θ_coarse)
+            all(other -> moved(q, θ_end, other) > _SAME_FIT, ends) && push!(ends, θ_end)
         end
-        θ_coarse = fit_measured(θ)
-        best = fresh_cost(θ_coarse) < fresh_cost(θ_measured) ? θ_coarse : θ_measured
-        theta2intra!(intra, best)
+        # Different ends are compared on the measured-σ cost with the neighbors found at each; a
+        # tie keeps the first.
+        best = length(ends) == 1 ? 1 : argmin([fresh_cost(q, t) for t in ends])
+        theta2intra!(intra, ends[best])
         return
     end
 
     # ---------------- merged-cloud path (iteration 2+) ----------------
-    x_all = ref_coords.x_all
-    y_all = ref_coords.y_all
-    σ_x_all = ref_coords.σ_x_all
-    σ_y_all = ref_coords.σ_y_all
-    ds_all = ref_coords.ds_all
-    exclude_ds = ref_coords.exclude_dataset
-    if intra.ndims == 3
-        z_all = ref_coords.z_all
-        σ_z_all = ref_coords.σ_z_all
-    end
+    others = findall(!=(ref_coords.exclude_dataset), ref_coords.ds_all)
+    # No reference available — fall back to per-dataset.
+    isempty(others) && return findintra!(intra, smld, dataset, maxn; skip_init=true)
 
-    # Count reference size once.
-    N_ref = 0
-    @inbounds for i in eachindex(ds_all)
-        if ds_all[i] != exclude_ds
-            N_ref += 1
-        end
-    end
-    if N_ref == 0
-        # No reference available — fall back to per-dataset.
-        return findintra!(intra, smld, dataset, maxn; skip_init=true)
-    end
-
-    # Allocate once: filtered σ_ref arrays (needed for per-pair divergence),
-    # and data_combined. Ref columns of data_combined are filled ONCE here;
-    # the cost function only rewrites the probe columns (1:N) per evaluation.
-    σ_x_ref = Vector{Float64}(undef, N_ref)
-    σ_y_ref = Vector{Float64}(undef, N_ref)
-    σ_z_ref = intra.ndims == 3 ? Vector{Float64}(undef, N_ref) : Float64[]
-    data_combined = Matrix{Float64}(undef, intra.ndims, N + N_ref)
-
-    let ref_idx = 0
-        @inbounds for i in eachindex(ds_all)
-            if ds_all[i] != exclude_ds
-                ref_idx += 1
-                data_combined[1, N + ref_idx] = x_all[i]
-                data_combined[2, N + ref_idx] = y_all[i]
-                σ_x_ref[ref_idx] = σ_x_all[i]
-                σ_y_ref[ref_idx] = σ_y_all[i]
-                if intra.ndims == 3
-                    data_combined[3, N + ref_idx] = z_all[i]
-                    σ_z_ref[ref_idx] = σ_z_all[i]
-                end
-            end
-        end
-    end
-
-    k = min(maxn, N + N_ref - 1)
-    state = NeighborState(N, k, rebuild_threshold, intra.ndims)
-    # last_drift_vecs initialised to +Inf so first cost eval always rebuilds.
-
-    if intra.ndims == 2
-        base_cost = θ -> costfun_entropy_intra_2D_merged(θ,
-            x, y, σ_x, σ_y, framenum,
-            σ_x_ref, σ_y_ref,
-            maxn, intra, nframes,
-            data_combined, state;
-            x_work=x_work, y_work=y_work)
-    else
-        base_cost = θ -> costfun_entropy_intra_3D_merged(θ,
-            x, y, z, σ_x, σ_y, σ_z, framenum,
-            σ_x_ref, σ_y_ref, σ_z_ref,
-            maxn, intra, nframes,
-            data_combined, state;
-            x_work=x_work, y_work=y_work, z_work=z_work)
-    end
+    q = NeighborSum(x, σ, Φ, maxn; own = true, Φ_test,
+                    x_ref = ref_coords.x_all[:, others], σ_ref = ref_coords.σ_all[:, others])
 
     # Soft boundary prior (only for :continuous mode — caller decides):
-    # cost += λ · (||intra(1) - start_target||² + ||intra(N) - end_target||²)
+    # cost += λ/(2N) · (||intra(1) - start_target||² + ||intra(N) - end_target||²)
     # Pulls the polynomial endpoints toward values consistent with neighboring
     # chunks' current inter+intra, keeping the intra fit MAP-consistent with
     # what findinter/warmstart will apply next. Either target may be `nothing`
@@ -368,60 +230,19 @@ function findintra!(intra::AbstractIntraDrift,
     # Without this prior on :continuous, merged-cloud intra can find polynomials
     # whose endpoints are far from the warmstart chain → a catastrophic
     # chunk-boundary blow-up on sparse data.
-    myfun = if boundary_prior === nothing
-        base_cost
-    else
-        # The entropy cost is a mean over the N localizations; as a log-posterior the data term is
-        # N times it, and the Gaussian prior on an endpoint gap is gap^2 / (2σ^2) = (λ/2) gap^2
-        # (λ = 1/σ^2). Dividing by N gives the weight relative to the mean: λ / (2N). With λ on
-        # the mean directly, the prior outweighed a data term that the self term keeps bounded
-        # (each localization's term varies by at most log(k + 1)).
-        let prior = boundary_prior, intra_ref = intra, N_frames = nframes, λ = boundary_prior.λ / (2 * N)
-            θ -> begin
-                c = base_cost(θ)
-                st = prior.start_target
-                en = prior.end_target
-                if st !== nothing
-                    @inbounds for dim in 1:intra_ref.ndims
-                        d = evaluate_at_frame(intra_ref.dm[dim], 1) - st[dim]
-                        c += λ * d * d
-                    end
-                end
-                if en !== nothing
-                    @inbounds for dim in 1:intra_ref.ndims
-                        d = evaluate_at_frame(intra_ref.dm[dim], N_frames) - en[dim]
-                        c += λ * d * d
-                    end
-                end
-                c
-            end
+    # The entropy cost is a mean over the N localizations; as a log-posterior the data term is
+    # N times it, and the Gaussian prior on an endpoint gap is gap^2 / (2σ^2) = (λ/2) gap^2
+    # (λ = 1/σ^2). Dividing by N gives the weight relative to the mean: λ / (2N). With λ on
+    # the mean directly, the prior outweighed a data term that the self term keeps bounded
+    # (each localization's term varies by at most log(k + 1)).
+    pulls = Pull[]
+    if boundary_prior !== nothing
+        for (target, column) in ((boundary_prior.start_target, 1), (boundary_prior.end_target, 3))
+            target === nothing || push!(pulls, Pull(boundary_prior.λ / (2 * N), Φ_test[:, column], target))
         end
     end
-
-    # Trigger the initial KDTree build while allow_rebuild=true, then freeze.
-    state.allow_rebuild = true
-    myfun(θ0)
-    state.allow_rebuild = false
-
-    opt = Optim.Options(iterations=10000, show_trace=false)  # Nelder-Mead stops on g_abstol only
-    max_outer = 3
-    local res
-    for _ in 1:max_outer
-        res = optimize(myfun, θ0, opt)
-        theta2intra!(intra, res.minimizer)
-        θ0 = res.minimizer
-
-        drift_vecs!(state.current_drift_vecs, intra, nframes)
-        if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) < state.rebuild_threshold
-            break
-        end
-
-        # Force one rebuild at current θ0, then refreeze for the next optimize pass.
-        state.allow_rebuild = true
-        myfun(θ0)
-        state.allow_rebuild = false
-    end
-    theta2intra!(intra, res.minimizer)
+    theta2intra!(intra, fit_drift(q, θ, pulls))
+    return
 end
 
 """
@@ -440,90 +261,43 @@ function filter_by_dataset(smld::SMLD, datasets::Vector{Int})
 end
 
 """
-Entropy cost `findinter!` minimizes, as a closure over shift `θ`: dataset `dataset_n`
-(intra-corrected only, shifted by `θ` through `inter`) merged with the already corrected
-`smld_corrected` datasets `ref_datasets`, with localization sigmas and `maxn` neighbors.
-Returns `(cost, state, N_n)`, or `nothing` when either side is empty. `cost(θ)` writes `θ`
-into `inter`; neighbors are rebuilt per `state` (`state.needs_initial_build = true` forces
-a rebuild at the next `θ`).
+The sum `findinter!` minimizes over a shift: dataset `dataset_n` (intra-corrected only) merged with the
+already corrected `smld_corrected` datasets `ref_datasets`, with localization sigmas and `maxn`
+neighbors. `nothing` when either side is empty.
 """
-function _inter_entropy_cost(dm::AbstractIntraInter,
+function _inter_sum(dm::AbstractIntraInter,
     smld_uncorrected::SMLD,
     smld_corrected::SMLD,
     dataset_n::Int,
     ref_datasets::Vector{Int},
-    maxn::Int,
-    inter::InterShift)
+    maxn::Int)
 
     n_dims = nDims(smld_uncorrected)
-
-    # Get UNCORRECTED coords for dataset_n
-    idx_n = [e.dataset == dataset_n for e in smld_uncorrected.emitters]
-    emitters_n = smld_uncorrected.emitters[idx_n]
-
-    # Apply ONLY intra-drift correction (not inter) to dataset_n
-    # This way the optimizer finds the TOTAL inter-shift needed.
-    x_n = Float64[correctdrift(e.x, e.frame, dm.intra[dataset_n].dm[1]) for e in emitters_n]
-    y_n = Float64[correctdrift(e.y, e.frame, dm.intra[dataset_n].dm[2]) for e in emitters_n]
-    σ_x_n = Float64[e.σ_x for e in emitters_n]
-    σ_y_n = Float64[e.σ_y for e in emitters_n]
-    if n_dims == 3
-        z_n = Float64[correctdrift(e.z, e.frame, dm.intra[dataset_n].dm[3]) for e in emitters_n]
-        σ_z_n = Float64[e.σ_z for e in emitters_n]
-    end
-
-    # Extract CORRECTED coords from reference datasets
-    idx_ref = [e.dataset in ref_datasets for e in smld_corrected.emitters]
-    emitters_ref = smld_corrected.emitters[idx_ref]
-
+    emitters_n = filter(e -> e.dataset == dataset_n, smld_uncorrected.emitters)
+    emitters_ref = filter(e -> e.dataset in ref_datasets, smld_corrected.emitters)
     # Guard against empty dataset_n or empty reference set (e.g., filtered-out
     # dataset, or a ref_datasets list with no surviving emitters). Without this
     # guard the KDTree build would throw on 0 points.
-    if length(emitters_n) == 0 || length(emitters_ref) == 0
-        return nothing
+    (isempty(emitters_n) || isempty(emitters_ref)) && return nothing
+
+    # Apply ONLY intra-drift correction (not inter) to dataset_n
+    # This way the optimizer finds the TOTAL inter-shift needed.
+    x, σ = _coordinates(emitters_n, n_dims)
+    for (i, e) in enumerate(emitters_n), d in 1:n_dims
+        x[d, i] = correctdrift(x[d, i], e.frame, dm.intra[dataset_n].dm[d])
     end
-
-    x_ref = Float64[e.x for e in emitters_ref]
-    y_ref = Float64[e.y for e in emitters_ref]
-    σ_x_ref = Float64[e.σ_x for e in emitters_ref]
-    σ_y_ref = Float64[e.σ_y for e in emitters_ref]
-    if n_dims == 3
-        z_ref = Float64[e.z for e in emitters_ref]
-        σ_z_ref = Float64[e.σ_z for e in emitters_ref]
-    end
-
-    # Pre-allocate work arrays
-    N_n = length(x_n)
-    N_ref = length(x_ref)
-    x_work = similar(x_n)
-    y_work = similar(y_n)
-
-    # Adaptive neighbor state - only rebuild KDTree when shift changes significantly
-    k = min(maxn, N_n + N_ref - 1)
-    rebuild_threshold = 0.1  # μm (100nm) - same as intra-dataset
-
-    # Build cost function
-    if n_dims == 2
-        # Pre-allocate combined data matrix for KDTree (avoids allocation per iteration)
-        data_combined = Matrix{Float64}(undef, 2, N_n + N_ref)
-        state = InterNeighborState(N_n, k, rebuild_threshold)
-        entropy_cost = θ -> costfun_entropy_inter_2D_merged(θ,
-            x_n, y_n, σ_x_n, σ_y_n,
-            x_ref, y_ref, σ_x_ref, σ_y_ref,
-            maxn, inter;
-            x_work=x_work, y_work=y_work, data_combined=data_combined, state=state)
-    else # 3D
-        z_work = similar(z_n)
-        data_combined = Matrix{Float64}(undef, 3, N_n + N_ref)
-        state = InterNeighborState3D(N_n, k, rebuild_threshold)
-        entropy_cost = θ -> costfun_entropy_inter_3D_merged(θ,
-            x_n, y_n, z_n, σ_x_n, σ_y_n, σ_z_n,
-            x_ref, y_ref, z_ref, σ_x_ref, σ_y_ref, σ_z_ref,
-            maxn, inter;
-            x_work=x_work, y_work=y_work, z_work=z_work, data_combined=data_combined, state=state)
-    end
-    return (entropy_cost, state, N_n)
+    return _shift_sum(x, σ, _coordinates(emitters_ref, n_dims)..., maxn)
 end
+
+"""
+The sum over which a whole dataset at `x` is shifted onto the localizations at `x_ref`. It leaves the
+own term out: the unbounded pull of the sum without it reaches a partner across the
+cross-correlation seed's bin, which the bounded term does not on precise data (a 20 nm shift at 2 nm
+precision was lost). The CC seed, the overlap arbiter and, in continuous mode, the penalty toward the
+measured shift guard it (CLAUDE.md, "Entropy self term").
+"""
+_shift_sum(x, σ, x_ref, σ_ref, maxn) =
+    NeighborSum(x, σ, ones(1, size(x, 2)), maxn; own = false, x_ref, σ_ref)
 
 """
     findinter!(dm, smld_uncorrected, dataset_n, ref_datasets, maxn; kwargs...)
@@ -567,9 +341,8 @@ function findinter!(dm::AbstractIntraInter,
     # Correct reference datasets fully (intra + inter) for comparison
     smld_corrected = precomputed_corrected !== nothing ? precomputed_corrected : correctdrift(smld_uncorrected, dm)
 
-    setup = _inter_entropy_cost(dm, smld_uncorrected, smld_corrected, dataset_n, ref_datasets, maxn, inter)
-    setup === nothing && return 0.0
-    (entropy_cost, state, _) = setup
+    q = _inter_sum(dm, smld_uncorrected, smld_corrected, dataset_n, ref_datasets, maxn)
+    q === nothing && return
 
     # Initial guess: use current inter value if non-zero (or if the caller chose it,
     # cc_init=false), otherwise try CC. This allows the second pass to refine from the
@@ -606,46 +379,10 @@ function findinter!(dm::AbstractIntraInter,
     end
 
     # Add regularization if specified: cost = entropy + λ*||θ - target||²
+    pulls = Pull[]
     if regularization_target !== nothing && regularization_lambda > 0.0
-        myfun = θ -> entropy_cost(θ) + regularization_lambda * sum((θ .- regularization_target).^2)
-    else
-        myfun = entropy_cost
+        push!(pulls, Pull(regularization_lambda, [1.0], regularization_target))
     end
-
-    # Optimize with gradient-based method for better convergence.
-    # BFGS handles flat entropy landscapes better than Nelder-Mead (2x slower but ~4x more accurate).
-    #
-    # Determinism: each optimize() call sees a frozen KDTree. The outer loop rebuilds
-    # neighbors only between optimize() calls, after the shift has moved beyond
-    # rebuild_threshold. This keeps BFGS's gradient approximation consistent — the
-    # function is not mutating underneath the optimizer. BFGS runs with Optim's default
-    # options.
-    # Trigger the initial KDTree build at θ0 while allow_rebuild=true, then freeze.
-    state.allow_rebuild = true
-    entropy_cost(θ0)
-    state.allow_rebuild = false
-
-    max_outer = 3
-    local res
-    for _ in 1:max_outer
-        res = optimize(myfun, θ0, BFGS())
-        theta2inter!(inter, res.minimizer)
-        θ0 = res.minimizer
-
-        # Check shift change from last rebuild
-        Δ2 = 0.0
-        for dim in 1:n_dims
-            Δ2 += (θ0[dim] - state.last_shift[dim])^2
-        end
-        if sqrt(Δ2) < state.rebuild_threshold
-            break
-        end
-
-        # Force one rebuild at current θ0, then freeze for the next optimize pass
-        state.allow_rebuild = true
-        entropy_cost(θ0)
-        state.allow_rebuild = false
-    end
-    theta2inter!(inter, res.minimizer)
-    return res.minimum
+    theta2inter!(inter, vec(fit_drift(q, Matrix(θ0'), pulls)))
+    return
 end

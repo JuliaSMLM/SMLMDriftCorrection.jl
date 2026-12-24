@@ -756,17 +756,11 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         # that blocks convergence on data with small inter-shifts.
         #
         # Memory: we pass ONE set of full arrays (no per-dataset mask copies). Each
-        # findintra! thread filters inline and allocates only the ref-filtered σ
-        # arrays + data_combined it actually uses.
+        # findintra! thread copies only the reference localizations it sums over.
         smld_shifted = apply_inter_only(smld, model)
         smld_full = correctdrift(smld, model)
-        x_all   = Float64[e.x   for e in smld_full.emitters]
-        y_all   = Float64[e.y   for e in smld_full.emitters]
-        σ_x_all = Float64[e.σ_x for e in smld_full.emitters]
-        σ_y_all = Float64[e.σ_y for e in smld_full.emitters]
-        ds_all  = Int[e.dataset for e in smld_full.emitters]
-        z_all   = n_dims == 3 ? Float64[e.z   for e in smld_full.emitters] : Float64[]
-        σ_z_all = n_dims == 3 ? Float64[e.σ_z for e in smld_full.emitters] : Float64[]
+        x_all, σ_all = _coordinates(smld_full.emitters, n_dims)
+        ds_all = Int[e.dataset for e in smld_full.emitters]
 
         # :continuous mode: compute soft endpoint prior for each chunk's intra fit.
         # Formulation is in TOTAL-DRIFT coordinates (matches findinter/warmstart
@@ -834,15 +828,7 @@ function _driftcorrect_iterate!(model::LegendrePolynomial, smld::SMLD,
         end
 
         Threads.@threads for nn = 1:n_datasets
-            ref = if n_dims == 2
-                (x_all = x_all, y_all = y_all,
-                 σ_x_all = σ_x_all, σ_y_all = σ_y_all,
-                 ds_all = ds_all, exclude_dataset = nn)
-            else
-                (x_all = x_all, y_all = y_all, z_all = z_all,
-                 σ_x_all = σ_x_all, σ_y_all = σ_y_all, σ_z_all = σ_z_all,
-                 ds_all = ds_all, exclude_dataset = nn)
-            end
+            ref = (; x_all, σ_all, ds_all, exclude_dataset = nn)
             prior = if boundary_priors === nothing
                 nothing
             else

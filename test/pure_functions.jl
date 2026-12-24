@@ -70,9 +70,9 @@ params_small = StaticSMLMConfig(
 end
 
 # -----------------------------------------------------------------------
-# Vector-delta rebuild gating (pure unit, no SMLD)
+# Size of a change of the drift by its vectors at three frames (pure unit, no SMLD)
 # -----------------------------------------------------------------------
-@testset "Rebuild gating: vector delta" begin
+@testset "Drift change: vector delta" begin
     # Same magnitude, opposite sign at the middle test frame — scalar
     # max_drift_magnitude would miss this; vector delta must catch it.
     last    = [0.0  0.05  0.0;
@@ -86,12 +86,6 @@ end
     current2 = [0.0  0.20  0.0;
                 0.0  0.00  0.0]
     @test DC.max_drift_vec_delta(current2, last) ≈ 0.15 atol = 1e-12
-
-    # NeighborState.last_drift_vecs initialised to +Inf so the first cost
-    # eval always rebuilds regardless of how small actual drift is.
-    st = DC.NeighborState(10, 5, 0.1, 2)
-    cur = [0.0 0.0 0.0; 0.0 0.0 0.0]
-    @test DC.max_drift_vec_delta(cur, st.last_drift_vecs) == Inf
 end
 
 # -----------------------------------------------------------------------

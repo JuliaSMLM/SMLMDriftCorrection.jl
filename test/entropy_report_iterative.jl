@@ -128,8 +128,8 @@ end
 @testset "Registered :iterative keeps the intra models with the lower entropy when a pass raises it" begin
     # Three simulated 500-frame datasets (Nmer2D, k_on 0.08) with a degree-2 drift of scale 0.035.
     # The second pass raises the entropy. Its inter shifts stand, and its intra models are kept
-    # only if they lower the entropy at those shifts; here they do not (-0.131738 against
-    # -0.131821 for the first pass's), so the first pass's intra models are returned. The
+    # only if they lower the entropy at those shifts; here they do not, so the first pass's
+    # intra models are returned. The
     # existing degree-0 test never reaches this choice, since its two intra models are equal.
     Random.seed!(5)
     (truth, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 3,
@@ -144,7 +144,7 @@ end
         quality = :iterative, maxn = 30, verbose = 1)
     @test info.converged
     @test info.entropy ≈ info.history[end] rtol = 1e-12
-    @test info.entropy ≈ -0.13182094 atol = 1e-6
+    @test info.entropy ≈ -0.13182305 atol = 1e-6
 end
 
 @testset "Continuation compares each pass with its own starting entropy" begin

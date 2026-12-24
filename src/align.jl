@@ -293,33 +293,11 @@ end
 function _align_entropy!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
 
-    # Extract reference coords once (shared across threads, read-only)
-    ref_emitters = smlds[1].emitters
-    x_ref = Float64[e.x for e in ref_emitters]
-    y_ref = Float64[e.y for e in ref_emitters]
-    σ_x_ref = Float64[e.σ_x for e in ref_emitters]
-    σ_y_ref = Float64[e.σ_y for e in ref_emitters]
-    if ndims_ref == 3
-        z_ref = Float64[e.z for e in ref_emitters]
-        σ_z_ref = Float64[e.σ_z for e in ref_emitters]
-    end
-    N_ref = length(ref_emitters)
+    # Reference coordinates, shared by the threads, read-only
+    x_ref, σ_ref = _coordinates(smlds[1].emitters, ndims_ref)
     tree_ref = _coord_tree(smlds[1], ndims_ref)
 
     Threads.@threads for i in 2:N
-        # Extract target coords
-        emitters_i = smlds[i].emitters
-        x_i = Float64[e.x for e in emitters_i]
-        y_i = Float64[e.y for e in emitters_i]
-        σ_x_i = Float64[e.σ_x for e in emitters_i]
-        σ_y_i = Float64[e.σ_y for e in emitters_i]
-        N_i = length(emitters_i)
-
-        if ndims_ref == 3
-            z_i = Float64[e.z for e in emitters_i]
-            σ_z_i = Float64[e.σ_z for e in emitters_i]
-        end
-
         # CC initial guess
         θ_cc = zeros(Float64, ndims_ref)
         cc_result = Float64.(findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT))
@@ -327,69 +305,13 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             θ_cc = cc_result
         end
 
-        # Build entropy cost function (same pattern as findinter!)
-        inter = InterShift(ndims_ref)
-        x_work = similar(x_i)
-        y_work = similar(y_i)
-        k = min(config.maxn, N_i + N_ref - 1)
-        rebuild_threshold = 0.1  # 100nm
-
-        if ndims_ref == 2
-            data_combined = Matrix{Float64}(undef, 2, N_i + N_ref)
-            state = InterNeighborState(N_i, k, rebuild_threshold)
-            entropy_cost = θ -> costfun_entropy_inter_2D_merged(θ,
-                x_i, y_i, σ_x_i, σ_y_i,
-                x_ref, y_ref, σ_x_ref, σ_y_ref,
-                config.maxn, inter;
-                x_work=x_work, y_work=y_work,
-                data_combined=data_combined, state=state)
-        else  # 3D
-            z_work = similar(z_i)
-            data_combined = Matrix{Float64}(undef, 3, N_i + N_ref)
-            state = InterNeighborState3D(N_i, k, rebuild_threshold)
-            entropy_cost = θ -> costfun_entropy_inter_3D_merged(θ,
-                x_i, y_i, z_i, σ_x_i, σ_y_i, σ_z_i,
-                x_ref, y_ref, z_ref, σ_x_ref, σ_y_ref, σ_z_ref,
-                config.maxn, inter;
-                x_work=x_work, y_work=y_work, z_work=z_work,
-                data_combined=data_combined, state=state)
-        end
-
-        # Regularize toward CC result: cost = entropy + λ*||θ - θ_cc||²
         # Penalize departures from the CC seed; the overlap arbiter guards the basin.
         # Same pattern as findinter! regularization.
         # λ chosen so that a 0.5 μm deviation from CC adds ~0.25 to cost,
         # which is significant relative to typical entropy differences (~0.1-1.0).
-        λ = 1.0
-        myfun = θ -> entropy_cost(θ) + λ * sum((θ .- θ_cc).^2)
-
-        opt = Optim.Options(iterations=10000, g_abstol=1e-8, show_trace=false)
-        # Deterministic objective for BFGS: freeze state during optimize, drive
-        # KDTree rebuilds from an outer loop (mirrors findinter!).
-        state.allow_rebuild = true
-        entropy_cost(θ_cc)
-        state.allow_rebuild = false
-
-        θ0 = copy(θ_cc)
-        local res
-        for _ in 1:3
-            res = optimize(myfun, θ0, BFGS(), opt)
-            θ0 = Float64.(res.minimizer)
-            Δ2 = 0.0
-            for dim in 1:ndims_ref
-                Δ2 += (θ0[dim] - state.last_shift[dim])^2
-            end
-            sqrt(Δ2) < state.rebuild_threshold && break
-            state.allow_rebuild = true
-            entropy_cost(θ0)
-            state.allow_rebuild = false
-        end
-        cost = θ -> begin
-            state.needs_initial_build = true
-            entropy_cost(θ)
-        end
-        shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
-                                  tree_ref, ndims_ref, cost)
+        q = _shift_sum(_coordinates(smlds[i].emitters, ndims_ref)..., x_ref, σ_ref, config.maxn)
+        refined = vec(fit_drift(q, Matrix(θ_cc'), [Pull(1.0, [1.0], θ_cc)]))
+        shifts[i] = _align_choose(smlds[i], refined, θ_cc, tree_ref, ndims_ref, θ -> _shift_cost(q, θ))
         _cc_too_far(cc_result) &&
             _warn_dropped_align_cc(i, smlds[i], cc_result, shifts[i], tree_ref, ndims_ref)
     end

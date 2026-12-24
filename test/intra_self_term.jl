@@ -23,16 +23,11 @@ end
 @testset "Neighbor lists exclude the query by identity (coincident localizations)" begin
     # Two localizations at the same position: KNN can return the other one first, so dropping the
     # first result kept the query itself and lost its only neighbor.
-    x = [0.0, 0.0, 1.0]; y = [0.0, 0.0, 1.0]
-    st = DC.NeighborState(3, 1, 0.1, 2)
-    DC.build_neighbors!(st, x, y)
-    @test st.neighbor_indices[1, 1] == 2
-    @test st.neighbor_indices[1, 2] == 1
-    z = [0.0, 0.0, 1.0]
-    st3 = DC.NeighborState(3, 1, 0.1, 3)
-    DC.build_neighbors!(st3, x, y, z)
-    @test st3.neighbor_indices[1, 1] == 2
-    @test st3.neighbor_indices[1, 2] == 1
+    for nd in (2, 3)
+        q = DC.NeighborSum(repeat([0.0 0.0 1.0], nd), fill(0.01, nd, 3), zeros(1, 3), 1; own = true)
+        DC.find_neighbors!(q, zeros(1, nd))
+        @test q.neighbors[1, 1:2] == [2, 1]
+    end
     nbr = zeros(Int, 2, 1)
     DC._fill_others!(nbr, 1, [5, 3, 7], 3, 2)
     @test nbr[:, 1] == [5, 7]
@@ -83,47 +78,6 @@ end
         dev(p, f) = [DC.evaluate_at_frame(p.dm[d], f) - DC.evaluate_at_frame(p.dm[d], 1) for d in 1:2]
         rms_err = sqrt(sum(f -> sum(abs2, dev(fit, f) .- dev(truth, f)), frames) / length(frames))
         @test rms_err < 0.010
-    end
-end
-
-@testset "Merged-cloud intra cost equals the self-inclusive sum (2D and 3D)" begin
-    # A fixed probe (the dataset being fitted) and reference (the other datasets): the merged
-    # cost must be entropy_HD(probe σ) minus the mean over probe localizations of
-    # log((1 + sum over the k nearest others of exp(-KL)) / (k + 1)).
-    rng = MersenneTwister(11)
-    nf = 10
-    for nd in (2, 3)
-        Np, Nr, k = 30, 40, 5
-        P = rand(rng, nd, Np); R = rand(rng, nd, Nr)
-        σP = 0.005 .+ 0.015 .* rand(rng, nd, Np); σR = 0.005 .+ 0.015 .* rand(rng, nd, Nr)
-        fr = rand(rng, 1:nf, Np)
-        intra = DC.IntraLegendre(nd, nf; degree = 1)
-        θ = nd == 2 ? [0.003, -0.002] : [0.003, -0.002, 0.001]
-        DC.theta2intra!(intra, θ)
-        corr = [DC.correctdrift(P[d, i], fr[i], intra.dm[d]) for d in 1:nd, i in 1:Np]
-        C = hcat(corr, R); σC = hcat(σP, σR)
-        expected_terms = map(1:Np) do i
-            d2 = [j == i ? Inf : sum(abs2, C[:, i] .- C[:, j]) for j in 1:(Np + Nr)]
-            nb = sortperm(d2)[1:k]
-            kl = map(nb) do j
-                nd == 2 ? DC.divKL_2D(C[1, i], C[2, i], σC[1, i], σC[2, i], C[1, j], C[2, j], σC[1, j], σC[2, j]) :
-                          DC.divKL_3D(C[1, i], C[2, i], C[3, i], σC[1, i], σC[2, i], σC[3, i],
-                                      C[1, j], C[2, j], C[3, j], σC[1, j], σC[2, j], σC[3, j])
-            end
-            log((1 + sum(exp.(-kl))) / (k + 1))
-        end
-        hd = nd == 2 ? DC.entropy_HD(σP[1, :], σP[2, :]) : DC.entropy_HD(σP[1, :], σP[2, :], σP[3, :])
-        expected = hd - sum(expected_terms) / Np
-        data_combined = hcat(zeros(nd, Np), R)
-        state = DC.NeighborState(Np, k, 0.1, nd)
-        got = if nd == 2
-            DC.costfun_entropy_intra_2D_merged(θ, P[1, :], P[2, :], σP[1, :], σP[2, :], fr,
-                σR[1, :], σR[2, :], k, intra, nf, data_combined, state)
-        else
-            DC.costfun_entropy_intra_3D_merged(θ, P[1, :], P[2, :], P[3, :], σP[1, :], σP[2, :], σP[3, :], fr,
-                σR[1, :], σR[2, :], σR[3, :], k, intra, nf, data_combined, state)
-        end
-        @test got ≈ expected rtol = 1e-12
     end
 end
 

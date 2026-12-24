@@ -280,20 +280,17 @@ end
 
 """
 Lazy inter entropy cost for dataset `d` against the corrected consensus `snap` of
-`others`, the objective `findinter!` minimizes (`_inter_entropy_cost`), as a function of
-a shift with neighbors built at that shift. Nothing is built unless it is called.
+`others`, the objective `findinter!` minimizes (`_inter_sum`), as a function of
+a shift with neighbors found at that shift. Nothing is built unless it is called.
 """
 function _arbiter_cost(model::LegendrePolynomial, smld::SMLD, snap::SMLD, d::Int,
                        others::Vector{Int}, maxn::Int)
-    setup = Ref{Any}(nothing)
+    q = Ref{Union{Nothing,NeighborSum}}(nothing)
     return function (θ)
-        if setup[] === nothing
-            scratch = InterShift(nDims(smld), zeros(nDims(smld)))
-            setup[] = _inter_entropy_cost(model, smld, snap, d, others, maxn, scratch)
-        end
-        (cost, state, _) = setup[]
-        state.needs_initial_build = true
-        return cost(Float64.(θ))
+        q[] === nothing && (q[] = _inter_sum(model, smld, snap, d, others, maxn))
+        return _shift_cost(q[], θ)
     end
 end
 
+"Entropy cost of the shift `θ` with neighbors found there, offset by `entropy_HD` (which `_COST_RTOL` is relative to)."
+_shift_cost(q::NeighborSum, θ) = entropy_HD((q.σ[d, :] for d in axes(q.σ, 1))...) + fresh_cost(q, Matrix{Float64}(θ'))

@@ -8,21 +8,6 @@ https://doi.org/10.1364/OE.426620
 Optimized for minimal allocations - uses scalar operations in inner loops.
 """
 
-# Zero-allocation logsumexp for pre-allocated buffers: log of the neighbor sum without the own
-# term, as the inter refine uses it (see costfun_entropy_inter_2D_merged)
-@inline function _logsumexp(x::AbstractVector{T}, n::Int) where T
-    m = x[1]
-    @inbounds for i in 2:n
-        xi = x[i]
-        m = ifelse(xi > m, xi, m)
-    end
-    s = zero(T)
-    @inbounds for i in 1:n
-        s += exp(x[i] - m)
-    end
-    return m + log(s)
-end
-
 """
     _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
 
