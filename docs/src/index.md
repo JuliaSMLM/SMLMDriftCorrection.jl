@@ -163,14 +163,18 @@ info.shifts  # [zeros(2), [dx, dy]]
 
 Use `transform=:affine` for a 2D affine correction. `info.transforms` then holds similarity approximations; `info.diagnostic` holds the exact affine coefficients and global shifts. See [`align_smld`](@ref) for requirements.
 
-### Residual Drift Diagnostics
+### Judging a Correction
 
-`driftcorrect` returns position-frame correlation diagnostics in `info.residual_correlation`, with per-dataset summaries and an inter-dataset check. Use [`position_frame_correlation`](@ref) to compute these diagnostics directly on any SMLD:
+Compare the entropy of the corrected data between settings; lower is better. Given several configs, `driftcorrect` returns the result with the lowest entropy:
 
 ```julia
-diag = position_frame_correlation(smld_corrected; K=20, mode=:intra)
-diag.summary.mean_abs_corr_x
+configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
+           for (degree, chunk_frames) in [(1, 0), (2, 0), (3, 0), (2, 5000), (2, 2500), (3, 2500)]]
+(smld_corrected, info) = driftcorrect(smld, configs)
+info.candidates  # every setting with its entropy; the result is that of the lowest
 ```
+
+`info.converged` and `info.residual_correlation` do not judge a correction. The first is always `true` for `:fft` and `:singlepass`. The second, computed by [`position_frame_correlation`](@ref), sees only a trend linear in frame number, which every fit removes.
 
 ### Warm Start / Continuation
 
@@ -193,7 +197,7 @@ Pass the original, uncorrected `smld` with its `info1`. Continuation reuses the 
 The modes use different inter-dataset algorithms; see Dataset Modes in [Theory and Workflow](@ref "Theory and Workflow"). `quality=:fft` ignores `dataset_mode`.
 
 - **`:registered`** (default): datasets are independent acquisitions (CC-primary inter alignment).
-- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). Use `drift_trajectory(info.model; cumulative=true)` for plotting accumulated drift.
+- **`:continuous`**: one long acquisition split into files or chunks (consecutive-chunk CC). `drift_trajectory(info.model)` gives the drift that was subtracted, including the shift at each chunk boundary.
 
 ## Algorithm
 

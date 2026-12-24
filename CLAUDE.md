@@ -151,9 +151,11 @@ With three or more datasets, the reference (DS1) is included so a misaligned ref
 (smld_corrected, info) = driftcorrect(smld; dataset_mode=:continuous)
 ```
 
-For trajectory plotting in continuous mode:
+No fixed degree and chunk length suits every drift: pass several configs and keep the lowest entropy (`driftcorrect(smld, configs)`, listed in `info.candidates`). On eight simulated sets of rings and rulers (no drift, linear, wave, random walk) the lowest entropy was within 0.2 nm of the best setting tried; the lowest `residual_correlation` picked errors up to 20 nm above it, since it sees only a linear trend.
+
+For trajectory plotting in continuous mode, use the default: `inter + intra`, the drift that was subtracted. `cumulative=true` starts at the first dataset's drift and leaves out the inter shifts of later datasets.
 ```julia
-traj = drift_trajectory(info.model; cumulative=true)
+traj = drift_trajectory(info.model)
 ```
 
 ## Usage Patterns

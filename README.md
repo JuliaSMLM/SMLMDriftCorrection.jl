@@ -64,6 +64,17 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 
 **Dataset mode guidance:** Use `:registered` (default) when datasets are independent acquisitions of the same FOV. Use `:continuous` when data is one long acquisition split across files, with `chunk_frames=4000` for long acquisitions. The two modes run different inter-dataset algorithms; `quality=:fft` ignores `dataset_mode`.
 
+### Choosing the degree and the chunk length
+
+No single setting suits every drift, and `info.converged` does not tell whether one did. One polynomial of degree 2 cannot follow a drift that turns more than once, and a flexible model on few localizations adds drift of its own. Try several settings on the same data; `driftcorrect` returns the result with the lowest entropy:
+
+```julia
+configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
+           for (degree, chunk_frames) in [(1, 0), (2, 0), (3, 0), (2, 5000), (2, 2500), (3, 2500)]]
+(smld_corrected, info) = driftcorrect(smld, configs)
+info.candidates  # every setting with its entropy; the result is that of the lowest
+```
+
 ## Output Format
 
 `driftcorrect()` returns `(smld_corrected::SMLD, info::DriftInfo)`.
@@ -75,10 +86,11 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.elapsed_s` | Wall time (seconds) |
 | `info.backend` | Computation backend (`:cpu`) |
 | `info.iterations` | Iterations completed (0 for `:fft`, 1 for `:singlepass`) |
-| `info.converged` | Whether convergence was achieved |
+| `info.converged` | Whether `:iterative` met its convergence test; always `true` for `:fft` and `:singlepass`, which have none. It says nothing about how much drift is left |
 | `info.entropy` | Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number |
 | `info.history` | Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`) |
-| `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
+| `info.candidates` | Every setting tried with its entropy, when a vector of configs was given |
+| `info.residual_correlation` | Linear trend of local position with frame number (`intra_summary`, `intra_per_dataset`, `inter`); not a measure of correction quality, see `position_frame_correlation` below |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`) |
 
 ## Algorithm Pipeline
@@ -132,15 +144,15 @@ Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Sh
 ### drift_trajectory
 ```julia
 traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, without the inter shifts of later datasets
 ```
-Extract drift trajectory for plotting. Returns NamedTuple with `frames`, `x`, `y` (and `z` for 3D), `dataset`.
+Extract drift trajectory for plotting. The default is the drift that was subtracted, in both dataset modes. Returns NamedTuple with `frames`, `x`, `y` (and `z` for 3D), `dataset`.
 
 ### position_frame_correlation
 ```julia
 diag = position_frame_correlation(smld_corrected; K=20, mode=:intra)  # or mode=:inter
 ```
-Residual-drift diagnostic: correlation of local position residuals with frame number (`:intra`, per dataset) or dataset index (`:inter`). `driftcorrect` stores it in `info.residual_correlation`.
+Correlation of local position residuals with frame number (`:intra`, per dataset) or dataset index (`:inter`). It sees only a linear trend, which every fit removes, so a smaller value does not mean a better correction; compare `info.entropy` between settings instead. `driftcorrect` stores it in `info.residual_correlation`.
 
 ### filter_emitters
 ```julia

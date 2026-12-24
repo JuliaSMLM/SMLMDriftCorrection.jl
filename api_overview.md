@@ -64,11 +64,12 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `elapsed_s::Float64`: Wall time in seconds
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
-- `converged::Bool`: Whether convergence was achieved
+- `converged::Bool`: Whether `:iterative` met its convergence test; always `true` for `:fft` and `:singlepass`, which have none. It says nothing about how much drift is left
 - `entropy::Float64`: Final entropy value (a sum over localizations; divide by `length(smld.emitters)` for a size-independent number)
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`)
-- `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
+- `candidates::Vector`: `(config, entropy)` of every setting tried, when a vector of configs was given; empty otherwise
+- `residual_correlation::NamedTuple`: Linear trend of local position with frame number (intra_summary, intra_per_dataset, inter); not a measure of correction quality
 
 ### AlignConfig
 
@@ -126,6 +127,7 @@ AbstractAlignTransform
 
 ```julia
 driftcorrect(smld::SMLD, config::DriftConfig) -> (SMLD, DriftInfo)
+driftcorrect(smld::SMLD, configs::AbstractVector{<:DriftConfig}) -> (SMLD, DriftInfo)  # tries each, returns the lowest entropy
 driftcorrect(smld::SMLD; kwargs...) -> (SMLD, DriftInfo)
 driftcorrect(smld::SMLD, info::DriftInfo; kwargs...) -> (SMLD, DriftInfo)
 ```
@@ -199,7 +201,7 @@ Extract drift trajectory from fitted model for plotting.
 **Keywords:**
 - `dataset`: specific dataset to extract (default: all)
 - `frames`: frame range to evaluate (default: 1:n_frames)
-- `cumulative`: if true, chain datasets end-to-end showing total accumulated drift (useful for continuous mode)
+- `cumulative`: if true, start at the first dataset's drift and join the datasets' polynomials end to end, without the inter shifts of later datasets (in continuous mode, the shift measured at each chunk boundary). The default is the drift that was subtracted
 
 **Returns:** `(frames, x, y, dataset)` or `(frames, x, y, z, dataset)` for 3D
 
@@ -207,7 +209,7 @@ Extract drift trajectory from fitted model for plotting.
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
 traj = drift_trajectory(info.model)
-traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
+traj = drift_trajectory(info.model; cumulative=true)  # polynomials joined end to end, without the inter shifts of later datasets
 ```
 
 ### position_frame_correlation
@@ -216,7 +218,7 @@ traj = drift_trajectory(info.model; cumulative=true)  # for continuous mode
 position_frame_correlation(smld::SMLD; K::Int=20, mode::Symbol=:intra) -> NamedTuple
 ```
 
-Residual-drift diagnostic: correlates local position residuals (position minus the mean of the `K` nearest spatial neighbors) with frame number (`mode=:intra`, per dataset, with a `summary`) or dataset index (`mode=:inter`, across datasets). `driftcorrect` stores the result on the corrected data in `info.residual_correlation`.
+Correlates local position residuals (position minus the mean of the `K` nearest spatial neighbors) with frame number (`mode=:intra`, per dataset, with a `summary`) or dataset index (`mode=:inter`, across datasets). `driftcorrect` stores the result on the corrected data in `info.residual_correlation`. It sees only a linear trend, which every fit removes, so a smaller value does not mean a better correction; compare `info.entropy` between settings instead.
 
 ## Non-Exported Public API
 
@@ -488,7 +490,15 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 ```julia
 config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
 (smld_corrected, info) = driftcorrect(smld, config)
-traj = drift_trajectory(info.model; cumulative=true)
+traj = drift_trajectory(info.model)
+```
+
+### Try Several Settings, Keep the Lowest Entropy
+```julia
+configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
+           for (degree, chunk_frames) in [(1, 0), (2, 0), (3, 0), (2, 5000), (2, 2500), (3, 2500)]]
+(smld_corrected, info) = driftcorrect(smld, configs)
+info.candidates  # every setting with its entropy; the result is that of the lowest
 ```
 
 ### Warm Start from Previous Result

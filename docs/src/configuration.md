@@ -87,13 +87,25 @@ DriftInfo
 (smld_corrected, info) = driftcorrect(smld, DriftConfig())
 
 # Diagnostics
-info.converged     # true if convergence criterion met
+info.converged     # :iterative met its convergence test (always true for :fft and :singlepass); not a measure of quality
 info.entropy       # final entropy value (sum over localizations; divide by length(smld.emitters) for a size-independent number)
 info.elapsed_s     # wall time in seconds
 info.iterations    # iterations completed (0 for :fft, 1 for :singlepass)
-info.residual_correlation  # position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
+info.candidates    # every setting tried with its entropy (when a vector of configs was given)
+info.residual_correlation  # linear trend of local position with frame number; not a measure of quality
 info.history       # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
 info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false)
+```
+
+### Choosing the Degree and the Chunk Length
+
+Compare settings by the entropy of the corrected data, which `driftcorrect` does when it is given several configs with the same `maxn`:
+
+```julia
+configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
+           for (degree, chunk_frames) in [(1, 0), (2, 0), (3, 0), (2, 5000), (2, 2500), (3, 2500)]]
+(smld_corrected, info) = driftcorrect(smld, configs)
+info.candidates  # every setting with its entropy; the result is that of the lowest
 ```
 
 ### Drift Trajectory
@@ -104,7 +116,8 @@ Extract the fitted drift model for plotting:
 traj = drift_trajectory(info.model)
 # traj.frames, traj.x, traj.y (and traj.z for 3D)
 
-# For continuous mode, chain datasets end-to-end
+# Joins the datasets' polynomials end to end, without the inter shifts of later datasets (in
+# continuous mode, the shift at each chunk boundary); the default above is the drift that was subtracted
 traj = drift_trajectory(info.model; cumulative=true)
 ```
 

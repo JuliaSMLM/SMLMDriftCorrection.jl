@@ -1,22 +1,23 @@
 """
-Diagnostics for evaluating drift correction quality.
-
-These functions are read-only and do not modify the drift model or SMLD.
-They are intended to be run before/after `driftcorrect` to assess whether
-residual drift remains in a corrected dataset.
+Read-only diagnostics on an SMLD; they do not modify the drift model or SMLD.
 """
 
 """
     position_frame_correlation(smld::SMLD; K::Int=20, mode::Symbol=:intra)
 
-Diagnose residual drift by correlating local position residuals with frame
-number (intra mode) or dataset index (inter mode).
+Correlate local position residuals with frame number (intra mode) or dataset
+index (inter mode).
 
 For each localization, the `K` nearest spatial neighbors are found and a
-residual is computed as `pos_i - mean(neighbor_positions)`. If drift
-correction is effective, these residuals should be uncorrelated with frame
-number (intra mode) or dataset index (inter mode). A nonzero correlation
-indicates remaining systematic drift.
+residual is computed as `pos_i - mean(neighbor_positions)`.
+
+!!! warning "Not a measure of correction quality"
+    The correlation sees only a trend that is linear in frame number (or dataset index). A
+    polynomial fit removes that trend first, so drift the model could not follow, such as a
+    wave, can leave a correlation near zero. Correctly corrected data has a nonzero one too,
+    because neighbors of other molecules enter the mean, and its size depends on the sample.
+    A smaller value therefore does not mean a better correction. To compare corrections of the
+    same data use `info.entropy` (lower is better), or give `driftcorrect` a vector of configs.
 
 # Arguments
 - `smld::SMLD`: localization dataset (2D or 3D, single or multi-dataset)
@@ -47,7 +48,7 @@ The `corr_z` and `residuals_z` fields are `nothing` for 2D data.
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
 diag = position_frame_correlation(smld_corrected; K=20, mode=:intra)
-diag.summary.mean_abs_corr_x  # small values indicate good correction
+diag.summary.mean_abs_corr_x
 ```
 """
 function position_frame_correlation(smld::SMLD; K::Int=20, mode::Symbol=:intra)

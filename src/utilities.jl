@@ -163,9 +163,12 @@ Extract drift trajectory from a drift model for plotting.
 - `model`: Polynomial or LegendrePolynomial drift model
 - `dataset`: specific dataset to extract (default: all datasets)
 - `frames`: frame range to evaluate (default: 1:n_frames for each dataset)
-- `cumulative`: if true, chain datasets end-to-end showing total accumulated drift.
-  Useful for registered acquisitions where you want to visualize what drift
-  would look like without stage registration. Default: false.
+- `cumulative`: if true, start at the first dataset's drift and join the datasets' polynomials
+  end to end, leaving out the inter shifts of the later datasets. Useful for registered
+  acquisitions where you want to visualize what drift would look like without stage
+  registration. In continuous mode it leaves out the shift measured at each chunk
+  boundary; use the default there, which is the drift that was subtracted.
+  Default: false.
 
 With `cumulative=false` each point is the *total* drift of its dataset at that frame,
 `inter[ds] + intra[ds](frame)`: the inter-dataset shift is included, so the extrema of
@@ -185,7 +188,7 @@ NamedTuple with fields ready for plotting:
 (smld_corrected, info) = driftcorrect(smld; dataset_mode=:registered)
 traj = drift_trajectory(info.model)  # Each dataset relative to ds1
 
-# Cumulative view - chains datasets end-to-end
+# Registered data as if the stage had not been re-registered between datasets
 traj_cumul = drift_trajectory(info.model; cumulative=true)
 plot(traj_cumul.frames, traj_cumul.x, label="X drift (cumulative)")
 ```
@@ -216,8 +219,10 @@ function drift_trajectory(model::AbstractIntraInter;
     idx = 1
     global_frame = 0
 
-    # Cumulative offset - chains endpoint of ds N to start of ds N+1
-    cumulative_offset = zeros(ndims)
+    # Cumulative offset - the first dataset's shift, then chains endpoint of ds N to start of
+    # ds N+1. Continuous mode anchors the drift at zero in the first frame, so the first
+    # dataset's shift is not zero there; without it the curve is off by that shift throughout.
+    cumulative_offset = Float64.(model.inter[first(datasets_to_process)].dm)
 
     for ds in datasets_to_process
         # Frame range for this dataset
@@ -243,7 +248,7 @@ function drift_trajectory(model::AbstractIntraInter;
             all_frames[idx] = global_frame
 
             if cumulative
-                # Cumulative mode: offset + intra drift only (no inter)
+                # Cumulative mode: offset + intra drift only (no inter of the later datasets)
                 all_x[idx] = cumulative_offset[1] + drift[1]
                 all_y[idx] = cumulative_offset[2] + drift[2]
                 if ndims == 3

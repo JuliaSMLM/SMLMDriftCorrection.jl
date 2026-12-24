@@ -141,30 +141,29 @@ Supports warm start via `info.model`.
 - `elapsed_s::Float64`: Wall time in seconds
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative)
-- `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
+- `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass, which have none); says nothing about how much drift is left
 - `entropy::Float64`: Final entropy value after correction. A sum over localizations, so it scales with their number; divide by `length(smld.emitters)` for a size-independent number
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
 - `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
 - `n_chunks::Int`: Chunks per dataset requested for continuous mode (default `0`)
-- `residual_correlation::NamedTuple`: Position-frame correlation diagnostic on corrected data.
-  - `intra_summary`: `(mean_abs_corr_x, mean_abs_corr_y, mean_abs_corr_z)` — per-dataset average
-  - `intra_per_dataset`: vector of `(dataset, n_locs, corr_x, corr_y, corr_z)` — flag bad datasets
-  - `inter`: `(corr_x, corr_y, corr_z)` — cross-dataset alignment quality
-  Low values (~0.01) indicate drift is well-corrected; high values indicate residual drift.
+- `candidates::Vector`: `(config, entropy)` of every setting tried, when `driftcorrect` was given a vector of configs; empty otherwise
+- `residual_correlation::NamedTuple`: Linear trend of local position with frame number (or dataset index) on corrected data.
+  - `intra_summary`: `(mean_abs_corr_x, mean_abs_corr_y, mean_abs_corr_z)` — average over datasets
+  - `intra_per_dataset`: vector of `(dataset, n_locs, corr_x, corr_y, corr_z)`
+  - `inter`: `(corr_x, corr_y, corr_z)` against dataset index
+  Not a measure of how good the correction is: see [`position_frame_correlation`](@ref). To judge a
+  correction, compare `entropy` between settings on the same data (lower is better).
 
 # Usage
 ```julia
 (smld_corrected, info) = driftcorrect(smld)
-info.converged    # check convergence
-info.entropy      # final value
+info.entropy      # lower is better between settings on the same data
+info.candidates   # every setting tried with its entropy (vector of configs only)
 info.elapsed_s    # timing
 info.history      # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
 info.roi_indices  # ROI used for estimation (nothing if auto_roi=false)
-info.residual_correlation.intra_summary.mean_abs_corr_y  # overall residual
-info.residual_correlation.intra_per_dataset[5].corr_y    # dataset 5 residual
-info.residual_correlation.inter.corr_y                   # inter-dataset alignment
 
 # Warm start from previous result
 (smld2, info2) = driftcorrect(smld2; warm_start=info.model)
@@ -183,19 +182,23 @@ info.residual_correlation.inter.corr_y                   # inter-dataset alignme
     dataset_mode::Symbol = :registered
     chunk_frames::Int = 0
     n_chunks::Int = 0
+    candidates::Vector{@NamedTuple{config::DriftConfig, entropy::Float64}} =
+        @NamedTuple{config::DriftConfig, entropy::Float64}[]
 end
 
 # Preserve the original positional constructors with defaults for the new metadata.
 function DriftInfo(model, elapsed_s, backend, iterations, converged, entropy, history,
-                   roi_indices, residual_correlation)
+                   roi_indices, residual_correlation, dataset_mode = :registered,
+                   chunk_frames = 0, n_chunks = 0)
     return DriftInfo(; model, elapsed_s, backend, iterations, converged, entropy, history,
-                       roi_indices, residual_correlation)
+                       roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 function DriftInfo{M}(model, elapsed_s, backend, iterations, converged, entropy, history,
-                      roi_indices, residual_correlation) where {M<:AbstractIntraInter}
-    return DriftInfo{M}(model, elapsed_s, backend, iterations, converged, entropy, history,
-                        roi_indices, residual_correlation, :registered, 0, 0)
+                      roi_indices, residual_correlation, dataset_mode = :registered,
+                      chunk_frames = 0, n_chunks = 0) where {M<:AbstractIntraInter}
+    return DriftInfo{M}(; model, elapsed_s, backend, iterations, converged, entropy, history,
+                          roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 """

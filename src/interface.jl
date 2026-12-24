@@ -3,6 +3,7 @@
 """
     driftcorrect(smld; kwargs...) -> (corrected_smld, info)
     driftcorrect(smld, config::DriftConfig) -> (corrected_smld, info)
+    driftcorrect(smld, configs::AbstractVector{<:DriftConfig}) -> (corrected_smld, info)
 
 Main interface for drift correction. Uses Legendre polynomial model with
 entropy-based cost function and adaptive KDTree neighbor building.
@@ -45,10 +46,16 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `elapsed_s`: Wall time in seconds
 - `backend`: Computation backend (`:cpu`)
 - `iterations`: Number of iterations completed
-- `converged`: Whether convergence was achieved
+- `converged`: Whether `:iterative` met its convergence test; always `true` for `:fft` and `:singlepass`,
+  which have none. It says nothing about how much drift is left
 - `entropy`: Final entropy value; scales with the number of localizations. Divide by `length(smld.emitters)` for a size-independent number
 - `history`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
-- `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
+- `residual_correlation`: Linear trend of local position with frame number on corrected data; not a measure
+  of how good the correction is, see [`position_frame_correlation`](@ref)
+- `candidates`: Every setting tried with its entropy, when a vector of configs was given (else empty)
+
+To judge a correction, compare `entropy` between settings on the same data (lower is better), which
+the method with a vector of configs does.
 
 # Errors
 A cross-correlation that fails in the FFT logs an `@error` line and stops the call
@@ -230,6 +237,45 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     )
 
     return (smld_corrected, info)
+end
+
+"""
+    driftcorrect(smld, configs::AbstractVector{<:DriftConfig}) -> (corrected_smld, info)
+
+Correct `smld` with each of `configs` and return the result with the lowest entropy.
+
+No single degree and chunk length suits every drift: too stiff a model leaves drift behind,
+too flexible a one on few localizations adds some. Both raise the entropy of the corrected
+localizations, so the lowest entropy tells the settings apart. `info` is that of the kept
+result, and `info.candidates` lists every setting with its entropy in the order given.
+
+All configs must have the same `maxn`: the entropy is summed over that many neighbors, so
+values with different `maxn` do not compare. The time is the sum of the single runs.
+
+# Example
+```julia
+configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
+           for (degree, chunk_frames) in [(1, 0), (2, 0), (3, 0), (2, 5000), (2, 2500), (3, 2500)]]
+(smld_corrected, info) = driftcorrect(smld, configs)
+info.candidates  # [(config = DriftConfig(...), entropy = ...), ...]
+```
+"""
+function driftcorrect(smld::SMLD, configs::AbstractVector{<:DriftConfig})
+    isempty(configs) && throw(ArgumentError("configs is empty: give at least one DriftConfig"))
+    allequal(c.maxn for c in configs) ||
+        throw(ArgumentError("configs differ in maxn: their entropies do not compare"))
+
+    best = driftcorrect(smld, first(configs))
+    candidates = [(config = first(configs), entropy = best[2].entropy)]
+    for config in Iterators.drop(configs, 1)
+        result = driftcorrect(smld, config)
+        push!(candidates, (; config, result[2].entropy))
+        if result[2].entropy < best[2].entropy
+            best = result
+        end
+    end
+    append!(best[2].candidates, candidates)
+    return best
 end
 
 """
