@@ -669,11 +669,13 @@ using Random
 
         # Test with custom ROI parameters
         (smld_custom, info_custom) = DC.driftcorrect(smld_drift;
-            auto_roi=true, σ_loc=0.015, σ_target=0.002, roi_safety_factor=1.5)
+            auto_roi=true, σ_loc=0.015, σ_target=0.002, roi_safety_factor=0.75)
         @test info_custom isa DC.DriftInfo
-        # these settings need few enough localizations for a region to be selected (the defaults
-        # need 5,334 of these 3,789, and select only above twice that); it covers every dataset's frames
+        # These settings need few enough localizations for a region to be selected: 563 for each of the
+        # 3 datasets, 1,689 together, and the 3,789 here are more than twice that (the defaults need
+        # 16,002). The region covers every dataset's frames.
         @test info_custom.roi_indices !== nothing
+        @test length(info_custom.roi_indices) >= 1689
 
         # Test auto_roi with 3D data
         (smld_roi3, info_roi3) = DC.driftcorrect(smld_drift3; auto_roi=true)
