@@ -66,7 +66,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 
 ### Choosing the degree and the chunk length
 
-No single setting suits every drift, and `info.converged` does not tell whether one did. One polynomial of degree 2 cannot follow a drift that turns more than once, and a flexible model on few localizations adds drift of its own. Try several settings on the same data; `driftcorrect` returns the result with the lowest entropy:
+No single setting suits every drift, and `info.converged` does not tell whether one did: one polynomial of degree 2, for example, cannot follow a drift that turns more than once. Try several settings on the same data; `driftcorrect` returns the result with the lowest entropy:
 
 ```julia
 configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
@@ -74,6 +74,8 @@ configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
 (smld_corrected, info) = driftcorrect(smld, configs)
 info.candidates  # every setting with its entropy; the result is that of the lowest
 ```
+
+The lowest entropy finds a setting that can follow the drift if the list has one, so include settings with chunks. It does not reject a degree too high for the data, because the entropy goes on falling as the degree rises: list only degrees the number of localizations supports.
 
 ## Output Format
 

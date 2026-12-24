@@ -108,6 +108,8 @@ configs = [DriftConfig(; dataset_mode=:continuous, degree, chunk_frames)
 info.candidates  # every setting with its entropy; the result is that of the lowest
 ```
 
+The lowest entropy finds a setting that can follow the drift if the list has one, so include settings with chunks. It does not reject a degree too high for the data, because the entropy goes on falling as the degree rises: list only degrees the number of localizations supports.
+
 ### Drift Trajectory
 
 Extract the fitted drift model for plotting:

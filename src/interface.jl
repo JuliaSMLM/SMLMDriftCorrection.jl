@@ -278,13 +278,20 @@ end
 
 Correct `smld` with each of `configs` and return the result with the lowest entropy.
 
-No single degree and chunk length suits every drift: too stiff a model leaves drift behind,
-too flexible a one on few localizations adds some. Both raise the entropy of the corrected
-localizations, so the lowest entropy tells the settings apart. `info` is that of the kept
-result, and `info.candidates` lists every setting with its entropy in the order given.
+No single degree and chunk length suits every drift. A setting too stiff for the drift leaves some
+behind and raises the entropy of the corrected localizations, so the lowest entropy finds a
+setting that follows the drift, provided the list has one: include settings with chunks. It does
+not find a degree too high for the data, since the entropy goes on falling as the degree rises:
+list only degrees the number of localizations supports.
 
-All configs must have the same `maxn`: the entropy is summed over that many neighbors, so
-values with different `maxn` do not compare. The time is the sum of the single runs.
+In continuous mode a setting whose drift jumps by more than 1 μm from one chunk to the next is
+left out, with a warning, unless every setting does: one acquisition does not move that far between
+two consecutive frames, and on few localizations a chunk laid on the wrong structure can have
+the lowest entropy.
+
+`info` is that of the kept result, and `info.candidates` lists every setting with its entropy
+in the order given. All configs must have the same `maxn`: the entropy is summed over that many
+neighbors, so values with different `maxn` do not compare. The time is the sum of the single runs.
 
 # Example
 ```julia
@@ -299,17 +306,43 @@ function driftcorrect(smld::SMLD, configs::AbstractVector{<:DriftConfig})
     allequal(c.maxn for c in configs) ||
         throw(ArgumentError("configs differ in maxn: their entropies do not compare"))
 
-    best = driftcorrect(smld, first(configs))
-    candidates = [(config = first(configs), entropy = best[2].entropy)]
-    for config in Iterators.drop(configs, 1)
+    candidates = @NamedTuple{config::DriftConfig, entropy::Float64}[]
+    local best, best_rank
+    for config in configs
         result = driftcorrect(smld, config)
-        push!(candidates, (; config, result[2].entropy))
-        if result[2].entropy < best[2].entropy
-            best = result
+        info = result[2]
+        push!(candidates, (; config, info.entropy))
+        jump = info.dataset_mode === :continuous ? _boundary_jump(info.model) : 0.0
+        if jump > _MAX_BOUNDARY_JUMP
+            @warn("SMLMDriftCorrection: degree=$(config.degree), chunk_frames=$(config.chunk_frames), " *
+                  "n_chunks=$(config.n_chunks) left out of the choice: its drift jumps by " *
+                  "$(round(jump, digits=2)) μm between two chunks")
+        end
+        rank = (jump > _MAX_BOUNDARY_JUMP, info.entropy)
+        if length(candidates) == 1 || rank < best_rank
+            best, best_rank = result, rank
         end
     end
     append!(best[2].candidates, candidates)
     return best
+end
+
+# Largest step (μm) between consecutive frames that one acquisition can plausibly make. In simulated
+# sparse acquisitions, chunks laid on the wrong structure jumped by 1.6 μm or more, all others
+# by at most 0.5 μm.
+const _MAX_BOUNDARY_JUMP = 1.0
+
+"""
+Largest step (μm) of the fitted drift from the last frame of one dataset to the first of the next.
+"""
+function _boundary_jump(model::LegendrePolynomial)
+    jump = 0.0
+    for n in 2:model.ndatasets
+        before = endpoint_drift(model.intra[n-1]) .+ model.inter[n-1].dm
+        after = startpoint_drift(model.intra[n]) .+ model.inter[n].dm
+        jump = max(jump, sqrt(sum(abs2, after .- before)))
+    end
+    return jump
 end
 
 """

@@ -245,10 +245,11 @@ function drift_trajectory(model::AbstractIntraInter;
 
     idx = 1
 
-    # Cumulative offset - the first dataset's shift, then chains endpoint of ds N to start of
-    # ds N+1. Continuous mode anchors the drift at zero in the first frame, so the first
-    # dataset's shift is not zero there; without it the curve is off by that shift throughout.
-    cumulative_offset = Float64.(model.inter[first(datasets_to_process)].dm)
+    # Cumulative offset - dataset 1's shift, then chains endpoint of ds N to start of ds N+1.
+    # Continuous mode anchors the drift at zero in the first frame, so dataset 1's shift is not
+    # zero there; without it the curve is off by that shift throughout. A later dataset requested
+    # alone has its polynomial only, as its shift is left out of the whole curve too.
+    cumulative_offset = first(datasets_to_process) == 1 ? Float64.(model.inter[1].dm) : zeros(ndims)
 
     for ds in datasets_to_process
 
