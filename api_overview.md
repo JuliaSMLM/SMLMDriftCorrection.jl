@@ -17,7 +17,7 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 
 A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
 
-The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement < 1e-4, both modes). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
+The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
 
 ## Types
 
@@ -65,9 +65,9 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
 - `converged::Bool`: Whether `:iterative` met its convergence test; always `true` for `:fft` and `:singlepass`, which have none. It says nothing about how much drift is left
-- `entropy::Float64`: Final entropy value (a sum over localizations; divide by `length(smld.emitters)` for a size-independent number)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each iteration (`:iterative` only; empty for `:fft` and `:singlepass`)
-- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`)
+- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper); already per localization, not a sum over them
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, each per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `candidates::Vector`: `(config, entropy)` of every setting tried, when a vector of configs was given; empty otherwise
 - `residual_correlation::NamedTuple`: Linear trend of local position with frame number (intra_summary, intra_per_dataset, inter); not a measure of correction quality
 
@@ -200,7 +200,7 @@ Extract drift trajectory from fitted model for plotting.
 
 **Keywords:**
 - `dataset`: specific dataset to extract (default: all)
-- `frames`: frame range to evaluate (default: 1:n_frames)
+- `frames`: frame range to evaluate within each dataset (default: all of its frames; the chunks of a chunked continuous run can differ in length). With several datasets the returned `frames` are global: a dataset's frame plus the frames of all datasets before it
 - `cumulative`: if true, start at the first dataset's drift and join the datasets' polynomials end to end, without the inter shifts of later datasets (in continuous mode, the shift measured at each chunk boundary). The default is the drift that was subtracted
 
 **Returns:** `(frames, x, y, dataset)` or `(frames, x, y, z, dataset)` for 3D
@@ -231,7 +231,7 @@ Combined intra + inter drift model using Legendre polynomial basis.
 
 **Fields:**
 - `ndatasets::Int`: Number of datasets
-- `n_frames::Int`: Frames per dataset
+- `n_frames::Int`: Frames per dataset of the input the model was built for (the longest chunk's count in a chunked run). Each dataset's polynomials span that dataset's own frames, which are fewer for a shorter chunk, so this is not every chunk's range
 - `intra::Vector{IntraLegendre}`: Per-dataset polynomial models
 - `inter::Vector{InterShift}`: Per-dataset constant shifts
 
@@ -290,9 +290,9 @@ Evaluate intra-dataset Legendre drift at a specific frame across all dimensions.
 
 ### endpoint_drift
 ```julia
-endpoint_drift(intra::IntraLegendre, n_frames::Int) -> Vector
+endpoint_drift(intra::IntraLegendre) -> Vector
 ```
-Evaluate Legendre drift at the last frame of a dataset. Evaluates at t=+1 in Legendre domain.
+Evaluate Legendre drift at the last frame of a dataset (its own frame count, which can be shorter than the model's `n_frames` for a chunk). Evaluates at t=+1 in Legendre domain, except for a one-frame dataset, which evaluates at t=0.
 
 ### startpoint_drift
 ```julia
@@ -368,7 +368,7 @@ Per-dataset constant shift for inter-dataset alignment.
 entropy_HD(σ_x::Vector, σ_y::Vector) -> Real
 entropy_HD(σ_x::Vector, σ_y::Vector, σ_z::Vector) -> Real
 ```
-Base entropy term H_i(D) from localization uncertainties only.
+Drift-independent first term of the intra cost, from localization uncertainties only: the sum over localizations of `½ log(2πe) + ½ Σ_k log σ_k` (not the full component entropy H_i, and not what `info.entropy` reports, which is per localization).
 
 ### ub_entropy
 ```julia
@@ -376,9 +376,9 @@ ub_entropy(x, y, σ_x, σ_y; maxn=200, divmethod="KL") -> Real
 ub_entropy(x, y, z, σ_x, σ_y, σ_z; maxn=200, divmethod="KL") -> Real
 ub_entropy(r::Matrix, σ::Matrix; maxn=200, divmethod="KL") -> Real
 ```
-Upper bound on entropy using k-nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
+Upper bound on the entropy of the localizations' Gaussian mixture, per localization, using each localization's own term and its k nearest neighbors. The matrix interface accepts N×K matrices (points as rows, dimensions as columns) for K=2 (2D) or K=3 (3D).
 
-**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`
+**divmethod options:** `"KL"` (default), `"Symmetric"`, `"Bhattacharyya"`, `"Mahalanobis"`. The value is an upper bound only with `"KL"`; the others evaluate the same expression with another divergence.
 
 ## Cross-Correlation Functions
 
@@ -418,7 +418,7 @@ findintra!(intra::AbstractIntraDrift, smld::SMLD, dataset::Int, maxn::Int; skip_
 Optimize intra-dataset drift using entropy minimization with adaptive KDTree rebuilding.
 
 **Keywords:**
-- `skip_init=false`: If true, skip random initialization (use when warmstarted externally)
+- `skip_init=false`: If true, keep the coefficients `intra` holds (use when warm-started externally) instead of starting at zero
 
 ### findinter!
 ```julia

@@ -19,14 +19,18 @@ Random.seed!(42)
             @test info.chunk_frames == get(chunking, :chunk_frames, 0)
             @test info.model.ndatasets == 3 * smld.n_datasets
 
+            # continuation takes the original, uncorrected input
             (continued, new_info) = @test_logs (:info, r"continuous-boundary max gap") match_mode = :any DC.driftcorrect(
-                corrected, info; max_iterations = 1, maxn = 20, verbose = 1)
+                smld, info; max_iterations = 1, maxn = 20, verbose = 1)
             @test new_info.dataset_mode == :continuous
             @test new_info.n_chunks == info.n_chunks
             @test new_info.chunk_frames == info.chunk_frames
             @test new_info.model.ndatasets == info.model.ndatasets
             @test new_info.model.n_frames == info.model.n_frames
-            @test new_info.iterations == info.iterations + 1
+            # the singlepass start and the kept passes, as in the history (a pass that raises the
+            # entropy is undone and not counted)
+            @test new_info.iterations == length(new_info.history)
+            @test new_info.iterations in (info.iterations, info.iterations + 1)
             @test continued.n_datasets == smld.n_datasets
             @test continued.n_frames == smld.n_frames
             @test [e.dataset for e in continued.emitters] == [e.dataset for e in smld.emitters]
@@ -41,11 +45,12 @@ end
 
 @testset "registered continuation" begin
     (corrected, info) = DC.driftcorrect(smld; degree = 1, maxn = 20)
-    (continued, new_info) = DC.driftcorrect(corrected, info; max_iterations = 1, maxn = 20)
+    (continued, new_info) = DC.driftcorrect(smld, info; max_iterations = 1, maxn = 20)
     @test new_info.dataset_mode == :registered
     @test new_info.n_chunks == 0
     @test new_info.chunk_frames == 0
-    @test new_info.iterations == info.iterations + 1
+    @test new_info.iterations == length(new_info.history)
+    @test new_info.iterations in (info.iterations, info.iterations + 1)
     @test continued.n_datasets == smld.n_datasets
     @test continued.n_frames == smld.n_frames
     @test length(continued.emitters) == length(smld.emitters)

@@ -8,7 +8,8 @@ https://doi.org/10.1364/OE.426620
 Optimized for minimal allocations - uses scalar operations in inner loops.
 """
 
-# Zero-allocation logsumexp for pre-allocated buffers
+# Zero-allocation logsumexp for pre-allocated buffers: log of the neighbor sum without the own
+# term, as the inter refine uses it (see costfun_entropy_inter_2D_merged)
 @inline function _logsumexp(x::AbstractVector{T}, n::Int) where T
     m = x[1]
     @inbounds for i in 2:n
@@ -22,25 +23,44 @@ Optimized for minimal allocations - uses scalar operations in inner loops.
     return m + log(s)
 end
 
+"""
+    _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
+
+Log of a localization's neighbor sum with its own term included. In the entropy bound of
+Cnossen et al. (2021) the sum over j runs over every component, j = i too, whose term is
+exp(-KL(p_i || p_i)) = exp(0) = 1. `x[1:n]` holds -KL to the n nearest other
+localizations. The self term bounds each localization's contribution from below by 0:
+a localization with no partner nearby contributes about log(1) = 0 whatever the distance to
+its nearest unrelated neighbor, instead of -KL to that neighbor, which grows with the
+squared distance without limit and lets isolated localizations decide a drift fit.
+"""
+@inline function _logsumexp_self(x::AbstractVector{T}, n::Int) where T
+    m = zero(T)  # the self term's exponent
+    @inbounds for i in 1:n
+        xi = x[i]
+        m = ifelse(xi > m, xi, m)
+    end
+    s = zero(T)
+    @inbounds for i in 1:n
+        s += exp(x[i] - m)
+    end
+    # -KL <= 0, so m = 0 in use: log1p keeps neighbor mass far below 1 (adding it to the 1 of
+    # the self term first would round it away)
+    return m == 0 ? log1p(s) : m + log(exp(-m) + s)
+end
+
 # ============================================================================
 # Entropy of localization uncertainties (H_i(D) base term)
 # ============================================================================
 
 """
-H_i(D) is the entropy of the distribution p(r), where
-D = {d(1),...,d(L)} is the drift at all frames (1 to L).
-The quantity below is Gaussian Mixture Model single components
-**summed** over all localizations provided (total Shannon entropy, not per-point).
-
-σ_x and σ_y are localization uncertainties.
-
-!!! warning "Scale note"
-    `entropy_HD` returns a sum of size ~N, while the neighbor divergence term
-    used in `entropy1_*`/`ub_entropy` is averaged per-localization (`out / N`).
-    The formula `entropy_HD - out/N` is therefore **dominated by the H(D) term**
-    as N grows — by design, since `entropy_HD` is θ-independent and is only a
-    constant offset for the optimizer. If you want a dataset-size-independent
-    number for diagnostics, divide by `length(σ_x)`.
+The drift-independent constant the fit costs carry: a sum over the localizations of
+`0.5 log(2πe) + 0.5 log(σ_x σ_y)` (3D: `σ_x σ_y σ_z`). It is not the entropy of the mixture's
+components (a K-dimensional Gaussian's is `(K/2) log(2πe) + Σ_k log σ_k`, see
+`_component_entropy_mean`), and the costs add it to a per-localization mean, so it
+dominates their value as N grows. It only offsets them: the fits' minima and the comparisons
+between candidates do not depend on it. The overlap arbiter's tie tolerance (`_COST_RTOL`)
+is relative to the cost and so scales with it.
 """
 function entropy_HD(σ_x::Vector{T}, σ_y::Vector{T}) where {T<:Real}
     c = T(0.5) * log(T(2) * T(π) * T(ℯ))
@@ -58,6 +78,29 @@ function entropy_HD(σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T}) where {T<
         out += c + T(0.5) * log(σ_x[i] * σ_y[i] * σ_z[i])
     end
     return out
+end
+
+"""
+    _component_entropy_mean(σ_x, σ_y[, σ_z]) -> T
+
+Mean over the localizations of the differential entropy of each one's Gaussian,
+`(K/2) log(2πe) + Σ_k log σ_k` for K axes: the first term of the entropy bound of
+Cnossen et al. (2021), which `ub_entropy` reports per localization.
+"""
+function _component_entropy_mean(σ_x::Vector{T}, σ_y::Vector{T}) where {T<:Real}
+    out = T(0)
+    @inbounds for i in eachindex(σ_x)
+        out += log(σ_x[i] * σ_y[i])
+    end
+    return log(T(2) * T(π) * T(ℯ)) + out / length(σ_x)
+end
+
+function _component_entropy_mean(σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T}) where {T<:Real}
+    out = T(0)
+    @inbounds for i in eachindex(σ_x)
+        out += log(σ_x[i] * σ_y[i] * σ_z[i])
+    end
+    return T(1.5) * log(T(2) * T(π) * T(ℯ)) + out / length(σ_x)
 end
 
 # ============================================================================
@@ -257,7 +300,7 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
     divfunc = select_divfunc_2D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
-    log_maxn = log(T(maxn))
+    log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
     out = T(0)
 
@@ -266,15 +309,19 @@ function entropy1_2D(idxs::Vector{Vector{Int}},
         xi, yi = x[i], y[i]
         sxi, syi = σ_x[i], σ_y[i]
 
-        for j in 1:maxn
-            jj = idx[j+1]  # +1 because first neighbor is self
+        j = 0
+        for jj in idx  # skip the query by identity (coincident points can come first)
+            j == maxn && break
+            jj == i && continue
+            j += 1
             kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
         end
 
-        out += _logsumexp(kldiv, maxn) - log_maxn
+        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return entropy_HD(σ_x, σ_y) - out / N
+    # weight 1/N of the mixture: out sums log((1 + Σ)/(maxn + 1)), so add log(N/(maxn + 1))
+    return _component_entropy_mean(σ_x, σ_y) - out / N + log(T(N) / T(maxn + 1))
 end
 
 """
@@ -289,7 +336,7 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
     divfunc = select_divfunc_3D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
-    log_maxn = log(T(maxn))
+    log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
     out = T(0)
 
@@ -298,16 +345,19 @@ function entropy1_3D(idxs::Vector{Vector{Int}},
         xi, yi, zi = x[i], y[i], z[i]
         sxi, syi, szi = σ_x[i], σ_y[i], σ_z[i]
 
-        for j in 1:maxn
-            jj = idx[j+1]
+        j = 0
+        for jj in idx  # skip the query by identity (coincident points can come first)
+            j == maxn && break
+            jj == i && continue
+            j += 1
             kldiv[j] = -divfunc(xi, yi, zi, sxi, syi, szi,
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
         end
 
-        out += _logsumexp(kldiv, maxn) - log_maxn
+        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
 
-    return entropy_HD(σ_x, σ_y, σ_z) - out / N
+    return _component_entropy_mean(σ_x, σ_y, σ_z) - out / N + log(T(N) / T(maxn + 1))
 end
 
 # ============================================================================
@@ -317,9 +367,17 @@ end
 """
 Entropy upper bound based on maxn nearest neighbors of each localization (2D).
 
-Returns `entropy_HD(σ_x, σ_y) - out/N`, where the first term is a **sum** over
-N localizations and the second is a per-localization average. The result scales
-with N through the `entropy_HD` term; divide by `length(x)` for per-locus bits.
+Returns the bound per localization, in nats: the mean entropy of the localizations' Gaussians
+(`_component_entropy_mean`) minus the mean over localizations i of
+`log((1 + Σ_j exp(-D(p_i ‖ p_j))) / N)`, j over i's `maxn` nearest other localizations, the 1
+being i's own term. This is the bound of Cnossen et al. (2021) with each localization's sum
+cut to itself and its `maxn` nearest others; the terms left out are positive, so with the
+default `divmethod = "KL"` the value stays an upper bound on the entropy of the mixture of the N
+Gaussians. The bound holds for the KL divergence only: with another `divmethod` the value is
+the same expression and need not bound the entropy (two 10 nm Gaussians 20 nm apart: -6.15
+nats with "Bhattacharyya", the mixture -6.04). Before 0.2.11 it left
+out the own term, normalized by `maxn` instead of N, and added the drift-independent
+`entropy_HD` sum instead of the mean component entropy.
 
 # Arguments
 - x, y: Vectors of localization positions
