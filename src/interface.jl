@@ -17,7 +17,9 @@ entropy-based cost function and adaptive KDTree neighbor building.
 - `dataset_mode=:registered`: selects the inter-dataset algorithm (`quality=:fft` ignores it):
     - `:registered`: datasets are independent acquisitions (CC-primary inter alignment)
     - `:continuous`: one acquisition split into files or chunks (consecutive-chunk CC)
-- `chunk_frames=0`: For continuous mode, split each dataset into chunks of this many frames
+- `chunk_frames=0`: For continuous mode, split each dataset into chunks of about this many frames:
+  `round(n_frames / chunk_frames)` equal chunks, the last taking the remainder (5999 frames
+  with `chunk_frames=4000` stay one chunk). Registered mode ignores it with a warning
 - `n_chunks=0`: Alternative to chunk_frames - specify number of chunks per dataset
 - `maxn=100`: Maximum number of neighbors for entropy calculation
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
@@ -129,7 +131,11 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
               maxlog=1)
     end
 
-    # Handle chunking for continuous mode
+    # Chunking applies to continuous mode only
+    if dataset_mode != :continuous && (chunk_frames > 0 || n_chunks > 0)
+        @warn("SMLMDriftCorrection: chunk_frames=$chunk_frames, n_chunks=$n_chunks ignored: " *
+              "chunking requires dataset_mode=:continuous (got :$dataset_mode)")
+    end
     chunk_info = nothing
     smld_work = smld
 
@@ -157,9 +163,12 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         # degree = 1 was checked for two distinct frames and fit with three coefficients)
         fit_degree = warm_start === nothing ? degree : warm_start.intra[1].dm[1].degree
         n_locs_total = length(smld_work.emitters)
+        # The formula sizes one dataset's polynomial fit; every dataset has its own, and the
+        # region's localizations are divided among them.
         n_locs_required = calculate_n_locs_required(smld_work.n_frames;
             degree=fit_degree, σ_loc=σ_loc, σ_target=σ_target,
             safety_factor=roi_safety_factor)
+        n_locs_required *= max(1, length(Set(e.dataset for e in smld_work.emitters)))
 
         # Only subsample if we have significantly more data than needed (2x threshold)
         if n_locs_total > 2 * n_locs_required

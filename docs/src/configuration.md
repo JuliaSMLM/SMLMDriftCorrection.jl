@@ -37,10 +37,11 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 
 ### Chunking (Continuous Mode)
 
-For long continuous acquisitions, a single polynomial may not capture complex drift. Use `chunk_frames` or `n_chunks` to split each dataset into temporal segments, each modeled independently:
+For long continuous acquisitions, a single polynomial may not capture complex drift. Use `chunk_frames` or `n_chunks` to split each dataset into temporal segments, each modeled independently. Registered mode ignores both with a warning:
 
 ```julia
-# Split into ~4000-frame chunks
+# Split into ~4000-frame chunks: round(n_frames / 4000) equal chunks, the last
+# taking the remainder (5999 frames stay one chunk)
 config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
 
 # Or specify number of chunks
@@ -53,7 +54,7 @@ Each chunk gets its own polynomial; consecutive chunks are aligned by cross-corr
 
 When `auto_roi=true`, the algorithm selects a dense rectangular subregion of the field of view for drift estimation, then applies the fitted model to all localizations. This can significantly speed up processing for large datasets while trading some accuracy (~1.4 nm vs ~0.5 nm RMSD in testing). The subregion is used only when it holds localizations of every dataset (every chunk, in chunked continuous mode) wherever in time the dataset has any: over the frames the dataset is observed in, from its first to its last, each twentieth that has localizations must have some in the subregion. The subregion is sized with the degree of the model actually fitted (a warm start's). Otherwise the fitted polynomial would be extrapolated to the other localizations' frames, and the run fits all localizations instead (`info.roi_indices` is then `nothing`).
 
-The ROI size is determined by `σ_loc`, `σ_target`, and `roi_safety_factor`:
+The ROI size is determined by `σ_loc`, `σ_target`, and `roi_safety_factor`, for each dataset (or chunk): the region holds that many localizations times the number of datasets, and all localizations are used when there are fewer than twice as many:
 
 ```julia
 config = DriftConfig(auto_roi=true, σ_loc=0.010, σ_target=0.001)
@@ -152,4 +153,4 @@ config = AlignConfig(method=:entropy, maxn=100)
 (aligned, info) = align_smld(smlds, config)
 ```
 
-The entropy method regularizes toward the cross-correlation initial guess to prevent optimizer divergence. Shift alignment works on both 2D and 3D data, threaded across datasets. Use `transform=:affine` for a 2D affine correction; see [`align_smld`](@ref) for requirements. `info.transforms` then holds similarity approximations, while `info.diagnostic` holds the exact affine coefficients and global shifts.
+The entropy method regularizes toward the cross-correlation initial guess to prevent optimizer divergence. It does not apply a shift with a component over 5 μm, and warns when the cross-correlation finds one; `method=:fft` applies a shift of any size. Shift alignment works on both 2D and 3D data, threaded across datasets. Use `transform=:affine` for a 2D affine correction; see [`align_smld`](@ref) for requirements. `info.transforms` then holds similarity approximations from the reference to each input (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`), while `info.diagnostic` holds the exact affine coefficients and global shifts.

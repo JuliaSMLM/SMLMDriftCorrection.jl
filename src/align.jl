@@ -26,7 +26,9 @@ Gaussian-rendered images.
 `method=:entropy` keeps a refined shift only when registered mode's overlap arbiter
 allows it. Occupancy chooses the basin; within 30 nm of the winner, lower entropy
 decides among candidates without a significant site-level deficit. This guards
-against refinement wandering to a wrong minimum.
+against refinement wandering to a wrong minimum. It does not apply a cross-correlation
+shift with a component over 5 μm: an SMLD farther than that from the reference is left
+unaligned, with a warning. `method=:fft` applies a shift of any size.
 
 `transform=:affine` is 2D only (3D data throws) and ignores `method`: it always runs the
 shift-field cross-correlation method and needs about 200 localizations per tile
@@ -35,9 +37,12 @@ shift-field cross-correlation method and needs about 200 localizations per tile
 # Returns
 Tuple `(aligned_smlds, info::AlignInfo)` where:
 - `aligned_smlds`: Vector of aligned SMLDs (first is unchanged)
-- `info.shifts[i]`: translation component for `smlds[i]` (`shifts[1]` = zeros)
+- `info.shifts[i]`: shift of `smlds[i]` (`shifts[1]` = zeros); for `:affine`, the displacement at
+  its centroid
 - `info.transforms[i]`: diagnostic transform (ShiftTransform for `:shift`; a similarity
-  fit `AffineTransform2D` for `:affine`).
+  fit `AffineTransform2D` for `:affine`, the forward transform from the reference to
+  `smlds[i]`; its `tx`, `ty` are its translation at the coordinate origin, so they differ
+  from `info.shifts[i]`, the displacement at the centroid).
 - `info.diagnostic`: `nothing` for `:shift`; for `:affine` a NamedTuple with
   `affine_coeffs[i] = (a, b, c, d, e, f)` and `global_shifts[i]` — the **exact**
   per-dataset correction applied (the two internal passes composed): subtract
@@ -211,16 +216,13 @@ function _align_affine_fft(smlds, N, ndims_ref, config, t0)
 
         # Total shift at the input centroid under the composed correction, which is
         # also the mean displacement of the localizations: G + A*(centroid - G) + t.
-        # The similarity fit below reuses it as its translation; independent x/y scale
-        # and shear from the general affine are not captured there.
         ux = mean(em.x for em in smlds[i].emitters) - total_global[1]
         uy = mean(em.y for em in smlds[i].emitters) - total_global[2]
         shifts[i] = [total_global[1] + total_a*ux + total_b*uy + total_c,
                      total_global[2] + total_d*ux + total_e*uy + total_f]
 
-        θ_fit = atan((total_d - total_b) / 2)
-        s_fit = sqrt(abs((1 + total_a) * (1 + total_e)))
-        transforms[i] = AffineTransform2D(θ_fit, s_fit, shifts[i][1], shifts[i][2])
+        centroid = [total_global[1] + ux, total_global[2] + uy]
+        transforms[i] = _similarity_from_correction(total_a, total_b, total_d, total_e, centroid, shifts[i])
     end
 
     elapsed = time() - t0
@@ -229,6 +231,27 @@ function _align_affine_fft(smlds, N, ndims_ref, config, t0)
     diag = (affine_coeffs = affine_coeffs, global_shifts = global_shifts)
     info = AlignInfo(shifts, transforms, elapsed, config.method, config.transform, :cpu, diag)
     return (aligned, info)
+end
+
+"""
+    _similarity_from_correction(a, b, d, e, centroid, shift) -> AffineTransform2D
+
+Similarity `x' = s R(θ) x + t` (reference to target, as `AffineTransform2D` documents) closest
+to an affine correction (target to reference) with linear part `M = I - [a b; d e]`, which for
+a pure similarity is `R(θ)' / s`. `θ` is the rotation nearest to `M'`, `s` the geometric mean
+scale, and `t` makes the similarity agree with the correction at `centroid`, the target's
+centroid, which the correction moves to `centroid - shift`. The translation of a similarity is its
+displacement of the coordinate origin, not of the centroid: the two differ by
+`(s R(θ) - I) * (centroid - shift)`, about 0.2 μm per degree of rotation 13 μm from the origin.
+"""
+function _similarity_from_correction(a, b, d, e, centroid, shift)
+    m11, m12, m21, m22 = 1 - a, -b, -d, 1 - e
+    θ = atan(m12 - m21, m11 + m22)
+    s = 1 / sqrt(abs(m11 * m22 - m12 * m21))
+    x, y = centroid .- shift               # where the correction puts the centroid
+    tx = centroid[1] - s * (cos(θ) * x - sin(θ) * y)
+    ty = centroid[2] - s * (sin(θ) * x + cos(θ) * y)
+    return AffineTransform2D(θ, s, tx, ty)
 end
 
 # --- FFT method: cross-correlation only ---
@@ -250,6 +273,21 @@ function _align_choose(sd, refined, θ_cc, tree, n_dims, cost)
     # The CC is also the incumbent, so equal entropy costs keep the seed.
     return Float64.(_arbitrate(refined, in_ref, θ_cc, in_cc, θ_cc, in_cc;
                                score, cost, w))
+end
+
+"""
+Warn that the cross-correlation shift `cc` of `smlds[i]` was not applied because a component is
+over 5 μm: the alignment then started from zero, so the shift returned (`kept`) is not that
+offset. The overlap with the reference at each shift is in the message, to judge which is right.
+"""
+function _warn_dropped_align_cc(i::Int, sd::SMLD, cc::Vector{Float64}, kept::Vector{Float64}, tree, n_dims::Int)
+    overlap(shift) = round(100 * _overlap_score(sd, shift, tree, _CC_VERIFY_RADIUS, n_dims), digits=1)
+    @warn("SMLMDriftCorrection: align_smld: smlds[$i]: the cross-correlation shift of " *
+          "$(round.(cc, digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
+          "It puts $(overlap(cc))% of the localizations within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of " *
+          "smlds[1]; the returned shift of $(round.(kept, digits=2)) μm, found from a start at zero, puts " *
+          "$(overlap(kept))% there. method=:fft applies a shift of any size")
+    return
 end
 
 function _align_entropy!(shifts, smlds, ndims_ref, config)
@@ -352,5 +390,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         end
         shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
                                   tree_ref, ndims_ref, cost)
+        _cc_too_far(cc_result) &&
+            _warn_dropped_align_cc(i, smlds[i], cc_result, shifts[i], tree_ref, ndims_ref)
     end
 end
