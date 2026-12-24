@@ -413,7 +413,7 @@ Find shift with Gaussian damping centered at `prior_shift` (`maxcount` as in `fi
 ```julia
 findintra!(intra::AbstractIntraDrift, smld::SMLD, dataset::Int, maxn::Int; skip_init::Bool=false)
 ```
-Optimize intra-dataset drift using entropy minimization with adaptive KDTree rebuilding.
+Optimize intra-dataset drift by entropy minimization (BFGS with exact derivatives on `NeighborSum`).
 
 **Keywords:**
 - `skip_init=false`: If true, keep the coefficients `intra` holds (use when warm-started externally) instead of starting at zero
@@ -428,13 +428,14 @@ Optimize inter-dataset shift for `dataset_n` against `ref_datasets` using merged
 The optimizer starts from the current shift; when that shift is exactly zero and `cc_init=true` (default) it starts from a
 cross-correlation instead. Pass `cc_init=false` to start from a chosen zero seed (the CC-primary path does).
 
-### NeighborState / InterNeighborState
+### NeighborSum
 ```julia
-NeighborState(N::Int, k::Int, rebuild_threshold::Real)
-InterNeighborState(N_n::Int, k::Int, rebuild_threshold::Real)
-InterNeighborState3D(N_n::Int, k::Int, rebuild_threshold::Real)
+NeighborSum(x, σ, Φ, maxn; own, x_ref, σ_ref, Φ_test)
+find_neighbors!(q::NeighborSum, θ)
+neighbor_cost!(G, q::NeighborSum, θ) -> Real
+fit_drift(q::NeighborSum, θ, pulls=Pull[]) -> θ
 ```
-Track KDTree neighbors for adaptive rebuilding during optimization. Rebuilds only when drift changes by more than `rebuild_threshold` (default: 0.1 μm). `InterNeighborState3D` initializes `last_shift` with 3 elements for 3D datasets (vs 2 for the default `InterNeighborState`).
+The entropy cost all fits minimize. It moves the localizations `x` (axes × localizations, precisions `σ`) by a drift linear in its parameters `θ` (parameters per axis × axes; `Φ` holds each parameter's effect on each localization) and sums over each one's `maxn` nearest others, from the same dataset and from `x_ref`. `neighbor_cost!` returns the cost and writes its derivative to `G`; `fit_drift` minimizes it with BFGS, finding the neighbors again when the drift has moved by more than 0.1 μm.
 
 ### filter_by_dataset
 ```julia
