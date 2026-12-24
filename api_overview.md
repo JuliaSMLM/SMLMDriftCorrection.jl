@@ -288,7 +288,7 @@ Evaluate intra-dataset Legendre drift at a specific frame across all dimensions.
 
 ### endpoint_drift
 ```julia
-endpoint_drift(intra::IntraLegendre) -> Vector
+endpoint_drift(intra::IntraLegendre[, n_frames::Int]) -> Vector
 ```
 Evaluate Legendre drift at the last frame of a dataset (its own frame count, which can be shorter than the model's `n_frames` for a chunk). Evaluates at t=+1 in Legendre domain, except for a one-frame dataset, which evaluates at t=0.
 

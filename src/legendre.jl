@@ -224,12 +224,12 @@ function _set_frame_counts!(model::LegendrePolynomial, counts::Vector{Int})
 end
 
 """
-    endpoint_drift(intra::IntraLegendre)
+    endpoint_drift(intra::IntraLegendre[, n_frames::Int])
 
 Evaluate Legendre drift at the endpoint of a dataset: its own last frame (`_frame_count`),
-where t = +1 (t = 0 for a one-frame dataset).
+where t = +1 (t = 0 for a one-frame dataset), or at frame `n_frames` when that is given.
 """
-endpoint_drift(intra::IntraLegendre) = evaluate_drift(intra, _frame_count(intra))
+endpoint_drift(intra::IntraLegendre, n_frames::Int = _frame_count(intra)) = evaluate_drift(intra, n_frames)
 
 """
     startpoint_drift(intra::IntraLegendre)
