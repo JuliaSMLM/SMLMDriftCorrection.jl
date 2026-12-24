@@ -26,6 +26,7 @@ const DC = SMLMDriftCorrection
     @test [DC._frame_count(m.intra[n]) for n in 1:3] == [333, 333, 335]
     # a chunk's end is its own last frame
     @test DC.endpoint_drift(m.intra[1]) == DC.evaluate_drift(m.intra[1], 333)
+    @test DC.endpoint_drift(m.intra[1], 300) == DC.evaluate_drift(m.intra[1], 300)
 
     # the trajectory covers the acquisition's frames once, in order
     traj = drift_trajectory(m)
