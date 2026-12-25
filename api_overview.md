@@ -31,7 +31,7 @@ Configuration for drift correction. All parameters have sensible defaults.
 
 **Fields:**
 - `quality::Symbol = :singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`)
-- `degree::Int = 2`: Legendre polynomial degree for intra-dataset drift
+- `degree::Int = 2`: Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie
 - `dataset_mode::Symbol = :registered`: Multi-dataset handling (`:registered` or `:continuous`)
 - `chunk_frames::Int = 0`: Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning)
 - `n_chunks::Int = 0`: Alternative: number of chunks per dataset
@@ -69,6 +69,9 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, each per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
+- `slice_error::Float64`: Largest shift (μm, x and y) of a time slice of the corrected data (at least 200 localizations) from all other localizations. Over 15 nm and over twice `slice_error_chance` logs a warning: the polynomials do not follow the drift (use chunks), or the stage jumped. `NaN` with too few localizations
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames
+- `slices::Vector{TimeSlice}`: Every slice, `(dataset, frames, n_locs, x, y)` with its shift in μm
 
 ### AlignConfig
 

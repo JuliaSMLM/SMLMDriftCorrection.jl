@@ -54,6 +54,12 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `entropy`: Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets)
 - `history`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
+- `slice_error`, `slice_error_chance`, `slices`: How far the time slices of the corrected data lie from the rest; see [`DriftInfo`](@ref)
+
+A warning is logged when a time slice lies more than 15 nm, and more than twice what arises by
+chance, from the rest of the corrected data: the drift is not one the fitted polynomials follow,
+or the stage jumped. A long movie then needs chunks (`dataset_mode=:continuous` with
+`chunk_frames` or `n_chunks`).
 
 # Errors
 A cross-correlation that fails in the FFT logs an `@error` line and stops the call
@@ -246,6 +252,10 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         inter = (corr_x=_diag_inter.corr_x, corr_y=_diag_inter.corr_y, corr_z=_diag_inter.corr_z),
     )
 
+    # Every time slice against all other localizations: warns where a part lies beside the rest
+    check = _slice_check(smld_corrected; parts = max(1, smld_work.n_datasets ÷ max(1, smld.n_datasets)))
+    _warn_slices(check)
+
     elapsed_s = (time_ns() - t_start) / 1e9
 
     info = DriftInfo(;
@@ -258,6 +268,9 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         history = result.history,
         roi_indices,
         residual_correlation = residual_corr,
+        slice_error = check.largest,
+        slice_error_chance = check.chance,
+        slices = check.slices,
         dataset_mode,
         chunk_frames = chunk_info === nothing ? 0 : chunk_frames,
         n_chunks = chunk_info === nothing ? 0 : n_chunks
@@ -346,8 +359,8 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     end
 
     # Continue with iterative refinement. The history and the iteration count describe this call:
-    # they start at the model it was given, on this input and maxn, counted as the first entry as
-    # a fresh run counts its singlepass start. Appending to the previous history mixed entropies
+    # they start at the model it was given (a :fft one after the :singlepass fits below), on this
+    # input and maxn, counted as the first entry as a fresh run counts its singlepass start. Appending to the previous history mixed entropies
     # of other data or another maxn into one series (a maxn 1 -> 100 continuation showed a pass
     # that raised the entropy as a fall).
     warned = fill(false, smld_work.n_datasets)
@@ -380,6 +393,10 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
         inter = (corr_x=_diag_inter.corr_x, corr_y=_diag_inter.corr_y, corr_z=_diag_inter.corr_z),
     )
 
+    # Every time slice against all other localizations: warns where a part lies beside the rest
+    check = _slice_check(smld_corrected; parts = max(1, smld_work.n_datasets ÷ max(1, smld.n_datasets)))
+    _warn_slices(check)
+
     elapsed_s = (time_ns() - t_start) / 1e9
 
     new_info = DriftInfo(;
@@ -392,6 +409,9 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
         history = iter_result.history,
         roi_indices = nothing,  # continuation fits all localizations of the input it is given
         residual_correlation = residual_corr,
+        slice_error = check.largest,
+        slice_error_chance = check.chance,
+        slices = check.slices,
         dataset_mode,
         chunk_frames,
         n_chunks

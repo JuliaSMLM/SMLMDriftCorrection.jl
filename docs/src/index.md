@@ -165,6 +165,8 @@ Use `transform=:affine` for a 2D affine correction. `info.transforms` then holds
 
 ### Residual Drift Diagnostics
 
+`driftcorrect` compares every time slice of the corrected data with all other localizations, stores the largest shift in `info.slice_error`, and logs a warning when part of the data lies beside the rest. See [Check of the Corrected Data](@ref).
+
 `driftcorrect` returns position-frame correlation diagnostics in `info.residual_correlation`, with per-dataset summaries and an inter-dataset check. Use [`position_frame_correlation`](@ref) to compute these diagnostics directly on any SMLD:
 
 ```julia
