@@ -39,6 +39,10 @@ entropy-based cost function and adaptive KDTree neighbor building.
   it as an L2 inter-shift prior in 0.2.7). Kept so existing calls and configs still
   construct; a non-default value logs a warning.
 
+Localizations with a position or uncertainty that is not finite, or an uncertainty not above zero
+(a fitter's failed fits), are left out of the fit, `info.entropy` and the checks. A warning counts
+them, and they are corrected like the others.
+
 # Quality Tiers
 - `:fft`: Fast cross-correlation only (~10x faster, less accurate)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
@@ -60,9 +64,12 @@ A warning is logged when a time slice lies more than 15 nm, and more than twice 
 chance, from the rest of the corrected data: the drift is not one the fitted polynomials follow,
 or the stage jumped. A long movie then needs chunks (`dataset_mode=:continuous` with
 `chunk_frames` or `n_chunks`). Another warning is logged for what this check cannot judge: a
-dataset or chunk with fewer than 200 localizations, and a slice without partners in the rest.
+dataset or chunk with fewer than 200 localizations, and a slice too few of whose molecules are seen
+again in the rest.
 
 # Errors
+Data without a single usable uncertainty throw an `ArgumentError`, except with `quality=:fft`,
+which reads none (`info.entropy` is then not finite).
 A cross-correlation that fails in the FFT logs an `@error` line and stops the call
 by rethrowing its original error. No quality tier continues without it. An input
 the cross-correlation refuses throws its own error without an `@error` line.
@@ -143,6 +150,9 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         @warn("SMLMDriftCorrection: chunk_frames=$chunk_frames, n_chunks=$n_chunks ignored: " *
               "chunking requires dataset_mode=:continuous (got :$dataset_mode)")
     end
+    # The fit sees only localizations it can use; the drift it finds is taken from all of them
+    usable = _usable(smld; uncertainties = quality != :fft)
+
     chunk_info = nothing
     smld_work = smld
 
@@ -162,32 +172,33 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
                                             _chunk_frame_counts(chunk_info)
 
     # Handle automatic ROI subsampling for faster estimation
-    smld_estimation = smld_work
+    smld_fit = _only(smld_work, usable)
+    smld_estimation = smld_fit
     roi_indices = nothing  # Track which indices were used (nothing if not subsampled)
 
     if auto_roi
         # the degree of the polynomials the fit uses: a warm start's (a degree-2 warm start with
         # degree = 1 was checked for two distinct frames and fit with three coefficients)
         fit_degree = warm_start === nothing ? degree : warm_start.intra[1].dm[1].degree
-        n_locs_total = length(smld_work.emitters)
+        n_locs_total = length(smld_fit.emitters)
         # The formula sizes one dataset's polynomial fit; every dataset has its own, and the
         # region's localizations are divided among them.
         n_locs_required = calculate_n_locs_required(smld_work.n_frames;
             degree=fit_degree, σ_loc=σ_loc, σ_target=σ_target,
             safety_factor=roi_safety_factor)
-        n_locs_required *= max(1, length(Set(e.dataset for e in smld_work.emitters)))
+        n_locs_required *= max(1, length(Set(e.dataset for e in smld_fit.emitters)))
 
         # Only subsample if we have significantly more data than needed (2x threshold)
         if n_locs_total > 2 * n_locs_required
-            roi = find_dense_roi(smld_work, n_locs_required)
-            smld_roi = filter_emitters(smld_work, roi)
+            roi = find_dense_roi(smld_fit, n_locs_required)
+            smld_roi = filter_emitters(smld_fit, roi)
             # The fit applies each dataset's polynomial to all its localizations, so the region
             # must hold localizations of each dataset wherever in time it has any; elsewhere the
             # polynomial is extrapolated (a chunk seen by the region in 200 of its 2000 frames
             # put its other localizations 4.4 μm off). Otherwise fit all localizations.
-            uncovered = _roi_frame_gaps(smld_work, smld_roi, smld_work.n_datasets)
+            uncovered = _roi_frame_gaps(smld_fit, smld_roi, smld_work.n_datasets)
             if isempty(uncovered)
-                roi_indices = roi
+                roi_indices = findall(usable)[roi]     # numbered as in the input
                 smld_estimation = smld_roi
                 if verbose > 0
                     @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
@@ -241,12 +252,13 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     smld_corrected = _apply_final_corrections(smld, smld_work, driftmodel, chunk_info, dataset_mode)
 
     # Compute final entropy
-    final_entropy = _compute_entropy(smld_corrected, maxn)
+    smld_judged = _only(smld_corrected, usable)
+    final_entropy = _compute_entropy(smld_judged, maxn)
 
     # Compute residual drift diagnostic (intra + inter)
-    _K = min(20, max(1, length(smld_corrected.emitters) ÷ max(1, smld_corrected.n_datasets) - 1))
-    _diag_intra = position_frame_correlation(smld_corrected; K=_K, mode=:intra)
-    _diag_inter = position_frame_correlation(smld_corrected; K=_K, mode=:inter)
+    _K = min(20, max(1, length(smld_judged.emitters) ÷ max(1, smld_judged.n_datasets) - 1))
+    _diag_intra = position_frame_correlation(smld_judged; K=_K, mode=:intra)
+    _diag_inter = position_frame_correlation(smld_judged; K=_K, mode=:inter)
     residual_corr = (
         intra_summary = _diag_intra.summary,
         intra_per_dataset = [(dataset=e.dataset, n_locs=e.n_locs, corr_x=e.corr_x, corr_y=e.corr_y, corr_z=e.corr_z) for e in _diag_intra.per_dataset],
@@ -255,8 +267,8 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
 
     # Every time slice against all other localizations: warns where a part lies beside the rest,
     # and where a dataset or chunk holds too few localizations to tell
-    parts = Int[e.dataset for e in smld_work.emitters]
-    check = _slice_check(smld_corrected, parts)
+    parts = Int[e.dataset for e in smld_fit.emitters]
+    check = _slice_check(smld_judged, parts)
     _warn_slices(check, quality)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
@@ -368,15 +380,17 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     # of other data or another maxn into one series (a maxn 1 -> 100 continuation showed a pass
     # that raised the entropy as a fall).
     warned = fill(false, smld_work.n_datasets)
+    usable = _usable(smld)
+    smld_fit = _only(smld_work, usable)
 
     # A :fft result holds no drift within the datasets. The iterations fit it against all datasets
     # from the current model only, a start that reaches no more than a small drift, so the
     # :singlepass fits, which also start from coarse ones, come first.
     if model.intra[1].dm[1].degree > 0 &&
        all(iszero, (c for intra in model.intra for p in intra.dm for c in p.coefficients))
-        _driftcorrect_singlepass!(model, smld_work, dataset_mode, maxn, verbose; skip_init=true, warned)
+        _driftcorrect_singlepass!(model, smld_fit, dataset_mode, maxn, verbose; skip_init=true, warned)
     end
-    iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
+    iter_result = _driftcorrect_iterate!(model, smld_fit, dataset_mode, maxn, max_iterations,
                                           convergence_tol, verbose,
                                           1, Float64[];
                                           warned)
@@ -385,12 +399,13 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     smld_corrected = _apply_final_corrections(smld, smld_work, model, chunk_info, dataset_mode)
 
     # Compute final entropy
-    final_entropy = _compute_entropy(smld_corrected, maxn)
+    smld_judged = _only(smld_corrected, usable)
+    final_entropy = _compute_entropy(smld_judged, maxn)
 
     # Compute residual drift diagnostic (intra + inter)
-    _K = min(20, max(1, length(smld_corrected.emitters) ÷ max(1, smld_corrected.n_datasets) - 1))
-    _diag_intra = position_frame_correlation(smld_corrected; K=_K, mode=:intra)
-    _diag_inter = position_frame_correlation(smld_corrected; K=_K, mode=:inter)
+    _K = min(20, max(1, length(smld_judged.emitters) ÷ max(1, smld_judged.n_datasets) - 1))
+    _diag_intra = position_frame_correlation(smld_judged; K=_K, mode=:intra)
+    _diag_inter = position_frame_correlation(smld_judged; K=_K, mode=:inter)
     residual_corr = (
         intra_summary = _diag_intra.summary,
         intra_per_dataset = [(dataset=e.dataset, n_locs=e.n_locs, corr_x=e.corr_x, corr_y=e.corr_y, corr_z=e.corr_z) for e in _diag_intra.per_dataset],
@@ -399,8 +414,8 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
 
     # Every time slice against all other localizations: warns where a part lies beside the rest,
     # and where a dataset or chunk holds too few localizations to tell
-    parts = Int[e.dataset for e in smld_work.emitters]
-    check = _slice_check(smld_corrected, parts)
+    parts = Int[e.dataset for e in smld_fit.emitters]
+    check = _slice_check(smld_judged, parts)
     _warn_slices(check, :iterative)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 

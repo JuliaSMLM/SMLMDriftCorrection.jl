@@ -101,16 +101,20 @@ info.history       # entropy after the singlepass start and each kept iteration,
 info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false, if its region is refused, and for every continuation)
 ```
 
+### Localizations the Fit Leaves Out
+
+A localization fit that failed often leaves an uncertainty of `Inf`, `NaN` or 0 (GaussMLE writes `Inf`). The entropy has no value for such a localization, nor for one whose position is not finite. `driftcorrect` and `align_smld` leave them out of the fit, `info.entropy` and the check below, count them in a warning, and apply the correction found to them too, so the output holds the same localizations as the input. Data without a single usable uncertainty, such as the true positions of a simulation, throw an `ArgumentError` in `driftcorrect`, except with `quality=:fft`, which reads none (the reported entropy is then not finite); `align_smld` returns the shift of the cross-correlation for them, with a warning under `method=:entropy`.
+
 ### Check of the Corrected Data
 
 Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset, or each chunk, is cut into slices of at least 200 localizations, consecutive in time (up to 8, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison, groups of the same size are spread evenly over all the data; their shifts show what arises by chance.
 
-A warning names the worst slice when its shift is over 15 nm and over twice the chance level. There are two usual reasons:
+A warning names the worst slice when its shift is over 15 nm and over twice the chance level. When molecules return so rarely that the groups find no partners, the chance level is `NaN` and the warning goes by the 15 nm alone. There are two usual reasons:
 
 - the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
 - the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.
 
-Partners are looked for within 1 μm along x and y. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. Slices without partners among the others are named too: hardly any molecule is seen again there, or the slice lies farther off. `slice_error` is `NaN` where the data give no two slices, or fewer than half of them find partners. With `quality=:fft`, which corrects no drift within a dataset, the warning says that instead. In 3D the check covers x and y, not z.
+Partners are looked for within 1 μm along x and y. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. A slice counts as shifted by more than 50 nm only where that shift explains the data clearly better than no shift does. Where molecules seldom return, a few pairs of neighbors can otherwise look like a shift after a right correction. Slices for which the data cannot tell are named in a warning of their own: too few of their molecules are seen again, or they lie farther off. The correction can then be right or wrong. `slice_error` is `NaN` where the data give no two slices, or fewer than half of them find partners. With `quality=:fft`, which corrects no drift within a dataset, the warning says that instead. In 3D the check covers x and y, not z.
 
 ### Drift Trajectory
 
@@ -170,3 +174,7 @@ config = AlignConfig(method=:entropy, maxn=100)
 ```
 
 The entropy method regularizes toward the cross-correlation initial guess to prevent optimizer divergence. It does not apply a shift with a component over 5 μm, and warns when the cross-correlation finds one; `method=:fft` applies a shift of any size. Shift alignment works on both 2D and 3D data, threaded across datasets. Use `transform=:affine` for a 2D affine correction; see [`align_smld`](@ref) for requirements. `info.transforms` then holds similarity approximations from the reference to each input (`tx`, `ty` are the translation at the coordinate origin, not the displacement in `info.shifts`), while `info.diagnostic` holds the exact affine coefficients and global shifts.
+
+A shift is searched by cross-correlation of images in which a bin counts at most 4 localizations. Where the two SMLDs share few sites, a bright spot that only one of them has can still win. The correlation with each occupied bin counted once is therefore tried too, and its shift is taken where it clearly puts more sites within 30 nm of the reference, a site counting once however often it was localized. Beads that both share keep their say: where the first shift clearly leads in sites localized over 20 times, it stays.
+
+Two warnings ask for a look at the result: fewer than 5 sites lie within 30 nm of the reference, or the two correlations disagree and neither is clearly better. No warning is not a proof. In simulated pairs in which each SMLD had 100 molecules or more of its own on about 120 μm² and they shared 5 sites or none, most shifts were wrong, and up to one in four of those came without a warning.

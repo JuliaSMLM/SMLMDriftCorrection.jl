@@ -67,6 +67,8 @@ params_small = StaticSMLMConfig(
           DC.calculate_n_locs_required(1000; σ_target = 0.002)
     @test DC.calculate_n_locs_required(5000) >
           DC.calculate_n_locs_required(1000)
+    # a molecule blinks no more often in a short movie: 200 frames asked for a 25th of what 1000 need
+    @test DC.calculate_n_locs_required(200) == DC.calculate_n_locs_required(1000)
 end
 
 # -----------------------------------------------------------------------

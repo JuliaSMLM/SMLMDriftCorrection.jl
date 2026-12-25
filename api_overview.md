@@ -17,6 +17,8 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 
 A cross-correlation that fails in the FFT logs an `@error` line and stops `driftcorrect` or `align_smld` by rethrowing its original error, including `transform=:affine`. An input the cross-correlation refuses throws its own error without an `@error` line. No tier continues without it. Continuous endpoint chaining is used at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws never uses that fallback. Interrupts propagate without an error log.
 
+Localizations with a position or uncertainty that is not finite, or an uncertainty not above 0 (a fitter's failed fits), are left out of the fit, `info.entropy` and the slice check of `driftcorrect` and out of the fit of `align_smld`, counted in a warning, and moved by the correction found like the others. Data without a single usable uncertainty throw an `ArgumentError` in `driftcorrect`, except with `quality=:fft`; `align_smld(method=:entropy)` then returns the cross-correlation's shift with a warning.
+
 The `:iterative` tier converges when both inter and intra parameter changes fall below `convergence_tol`, or when the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). Continuation (`driftcorrect(smld, info)`) reuses the original run's `dataset_mode` and chunking. See [Theory and Workflow](docs/src/theory_workflow.md) for the alignment rules.
 
 ## Types
@@ -70,7 +72,7 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
 - `slice_error::Float64`: Largest shift (μm, x and y) of a time slice of the corrected data (at least 200 localizations) from all other localizations. Over 15 nm and over twice `slice_error_chance` logs a warning: the polynomials do not follow the drift (use chunks), or the stage jumped. `NaN` with too few localizations; a dataset or chunk with fewer than 200 logs a warning of its own
-- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames; `NaN` where these find no partners (the warning then goes by the 15 nm alone)
 - `slices::Vector{TimeSlice}`: Every slice, `(dataset, frames, n_locs, x, y)` with its shift in μm
 
 ### AlignConfig
@@ -157,7 +159,7 @@ Align a vector of independent SMLD structures to a common reference (smlds[1]).
 For `method=:entropy`, registered mode's overlap arbiter picks the basin by occupancy and uses lower entropy among candidates within 30 nm of the winner that it does not significantly lead at the site level.
 
 **Transform modes:**
-- `transform=:shift` (default): Translation only. Methods: `:entropy` (CC + entropy refinement + overlap arbiter) or `:fft` (CC only).
+- `transform=:shift` (default): Translation only. Methods: `:entropy` (CC + entropy refinement + overlap arbiter) or `:fft` (CC only). The CC with each occupied bin counted once is tried too and taken where it clearly puts more sites within 30 nm of the reference; a warning is logged when fewer than 5 lie there, or when the two CCs disagree and neither is clearly better.
 - `transform=:affine`: Full 2D affine (anisotropic scale + rotation + shear + translation). Uses a 5×5 grid of local CC shifts and a quality-weighted least-squares affine fit, with two passes for refinement. See the `align_smld` docstring for requirements.
 
 **Arguments:**
@@ -254,7 +256,7 @@ Find shift between two SMLDs via cross-correlation of histogram images. Returns 
 limiting how much any heavily populated bin counts, so a single bright spot no longer captures the peak
 (an aggregate spread over many bins still can); `nothing` correlates raw counts.
 Every cross-correlation in `driftcorrect` and `align_smld` uses `maxcount=4`, except the affine tiles,
-which use uncapped Gaussian-rendered images.
+which use uncapped Gaussian-rendered images, and the second one of `transform=:shift`, which uses `maxcount=1`.
 
 ### find_affine_shift_field
 ```julia

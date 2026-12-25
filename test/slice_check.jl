@@ -135,3 +135,39 @@ end
     (_, info2) = @test_logs (:warn, r"time slices lie more than") match_mode = :any driftcorrect(s, info)
     @test info2.slice_error > 0.015 && info2.slice_error_chance > 0 && !isempty(info2.slices)
 end
+
+@testset "Slices that lie beside each other, where chance cannot be told, warn" begin
+    # 392 molecules 2 μm apart, seen once; the first 8 seen again at the end, 100 nm off
+    once = [(1.0 + 2 * ((k - 1) % 20), 1.0 + 2 * ((k - 1) ÷ 20)) for k in 1:392]
+    seen = vcat(once, [(x + 0.1, y) for (x, y) in once[1:8]])
+    s = BasicSMLD([Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = k, dataset = 1)
+                   for (k, (x, y)) in enumerate(seen)], IdealCamera(1:640, 1:640, 0.1), 400, 1, Dict{String,Any}())
+    (_, info) = @test_logs (:warn, r"100 nm \(too few molecules return to tell") match_mode = :any driftcorrect(s; quality = :fft)
+    @test info.slice_error ≈ 0.1 atol = 0.005
+    @test isnan(info.slice_error_chance)
+end
+
+@testset "Molecules that seldom return: too little data is not called a shift" begin
+    # About 650 localizations, a molecule returns 0.4 times on average. Pairs of neighbors in a hexamer then make
+    # peaks some 100 nm from zero that looked like a shift in 8 of 20 movies without drift
+    function said(seed, jump)
+        Random.seed!(seed)
+        (s, _) = simulate(StaticSMLMConfig(; density = 7.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1, nframes = 2000, framerate = 50.0);
+            pattern = Nmer2D(n = 6, d = 0.2), molecule = GenericFluor(photons = 5000.0, k_on = 0.01, k_off = 50.0),
+            camera = IdealCamera(1:64, 1:64, 0.1))
+        foreach(e -> e.frame > 1000 && (e.x += jump), s.emitters)
+        logger = Test.TestLogger()
+        with_logger(logger) do
+            check = check_of(s)
+            DC._warn_slices(check, :singlepass)
+            DC._warn_unchecked([length(s.emitters)], check)
+        end
+        messages = [string(l.message) for l in logger.logs]
+        return (shifted = any(contains("time slices lie"), messages), cannot_tell = any(contains("cannot be checked"), messages))
+    end
+    still = [said(seed, 0.0) for seed in 1:20]
+    @test count(r -> r.shifted, still) <= 3
+    jumped = [said(seed, 0.1) for seed in 1:20]
+    @test count(r -> r.shifted, jumped) >= 14
+    @test count(r -> !r.shifted && !r.cannot_tell, jumped) <= 3
+end
