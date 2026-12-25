@@ -97,8 +97,12 @@ end
 # zero start (the measured-σ fit alone left 100-210 nm).
 const _INTRA_COARSE_SIGMAS = (0.16, 0.08, 0.04)
 
-"Distance (μm) between two drifts below which two fits have reached the same minimum."
-const _SAME_FIT = 1.0e-4
+"""
+Whether two fits ended at the same drift: coefficients (μm) within 0.1 nm of each other. The coefficients
+are compared, not the drifts at a few frames, because two cubic drifts can agree at the first, middle
+and last frames and differ between them.
+"""
+_same_fit(a, b) = norm(a .- b) <= 1.0e-4
 
 "Positions and precisions (μm) of `emitters` as matrices, axes × localizations."
 function _coordinates(emitters, n_dims::Int)
@@ -158,7 +162,7 @@ function findintra!(intra::AbstractIntraDrift,
 
     # A cold start begins at zero drift (unless warm-started externally), also for a dataset too
     # small to fit, which keeps that zero. Before 0.2.11 it began at random coefficients of about
-    # 10 nm, from which both candidates below could land in a basin the zero start avoids (a
+    # 10 nm, from which every fit below could land in a basin the zero start avoids (a
     # stationary hand-built sample, 70.6 nm on 1 of 40 starts).
     if !skip_init
         for p in intra.dm
@@ -204,7 +208,7 @@ function findintra!(intra::AbstractIntraDrift,
             θ_coarse = minimize_cost(q, θ_coarse)
             widen!(q, 0.0)
             θ_end = fit_drift(q, θ_coarse)
-            all(other -> moved(q, θ_end, other) > _SAME_FIT, ends) && push!(ends, θ_end)
+            any(other -> _same_fit(θ_end, other), ends) || push!(ends, θ_end)
         end
         # Different ends are compared on the measured-σ cost with the neighbors found at each; a
         # tie keeps the first.

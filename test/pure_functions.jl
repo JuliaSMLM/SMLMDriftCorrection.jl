@@ -73,8 +73,8 @@ end
 # Size of a change of the drift by its vectors at three frames (pure unit, no SMLD)
 # -----------------------------------------------------------------------
 @testset "Drift change: vector delta" begin
-    # Same magnitude, opposite sign at the middle test frame — scalar
-    # max_drift_magnitude would miss this; vector delta must catch it.
+    # Same magnitude, opposite sign at the middle test frame: the difference of the vectors must
+    # catch it.
     last    = [0.0  0.05  0.0;
                0.0  0.00  0.0]
     current = [0.0 -0.06  0.0;

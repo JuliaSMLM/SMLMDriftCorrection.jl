@@ -122,7 +122,10 @@ end
 "Largest distance (μm) between the drifts `a` and `b` at the frames of `q.Φ_test`."
 moved(q::NeighborSum, a, b) = maximum(norm, eachcol((a .- b)' * q.Φ_test))
 
-"exp(x) for x ≤ 0 in a form the compiler turns into vector instructions; relative error below 1e-15."
+"""
+exp(x) for x ≤ 0 in a form the compiler turns into vector instructions. Relative error below 1e-15 down
+to x = -700; below that it stays at exp(-700), about 1e-304.
+"""
 @inline function _exp_neg(x::Float64)
     x = ifelse(x > -700.0, x, -700.0)
     z = muladd(x, 1.4426950408889634, 6.755399441055744e15)  # x / log(2), rounded, in the low bits
@@ -180,7 +183,8 @@ end
     neighbor_cost!(G, q, θ) -> cost
 
 Mean over the dataset's localizations of -log(neighbor sum / number of terms) at the drift `θ`, for
-the neighbors last found. `G`, when not `nothing`, receives the derivative with respect to `θ`.
+the neighbors last found. The entropies of the localizations' own Gaussians, which no drift changes,
+are left out; `_shift_cost` adds a constant for them where the overlap arbiter compares costs. `G`, when not `nothing`, receives the derivative with respect to `θ`.
 """
 function neighbor_cost!(G::Union{Nothing,AbstractMatrix{Float64}}, q::NeighborSum, θ::AbstractMatrix{Float64})
     _move!(q, θ)
@@ -214,7 +218,7 @@ end
 
 For each axis d the matrix H[:, :, d] of a parabola that touches the cost at `θ` and lies on or above
 it everywhere: the neighbors' shares of the sum are held at their values at `θ`. It sets the length of
-a minimization's first step, which cannot raise the cost.
+the first step a minimization tries: the lowest point of the parabola, or short of it, cannot raise the cost.
 """
 function curvature(q::NeighborSum, θ::AbstractMatrix{Float64})
     _move!(q, θ)
@@ -310,31 +314,11 @@ function fresh_cost(q::NeighborSum, θ::Matrix{Float64})
 end
 
 """
-    max_drift_magnitude(intra, nframes)
-
-Compute maximum drift magnitude across test frames for current polynomial.
-Kept for callers outside the cost-function hot path (e.g. findintra! outer
-loop convergence checks) — rebuild gating itself uses vector deltas now.
-"""
-function max_drift_magnitude(intra::AbstractIntraDrift, nframes::Int)
-    max_drift = 0.0
-    for frame in (1, max(1, nframes ÷ 2), max(1, nframes))
-        drift_sq = 0.0
-        for dim in 1:intra.ndims
-            d = evaluate_at_frame(intra.dm[dim], frame)
-            drift_sq += d * d
-        end
-        max_drift = max(max_drift, sqrt(drift_sq))
-    end
-    return max_drift
-end
-
-"""
     drift_vecs!(buf, intra, nframes)
 
-Fill `buf` (ndims × _DRIFT_TEST_FRAMES_N) with drift vectors at test frames
-[1, ⌊nframes/2⌋, nframes]. Using vectors (not just magnitudes) means a
-direction/sign change at the same magnitude is still picked up as a change.
+Fill `buf` (ndims × 3) with the drift vectors at frames [1, ⌊nframes/2⌋, nframes], from which
+the `:iterative` mode measures how far a pass moved the drift (`max_drift_vec_delta`). Vectors, not
+magnitudes, so a change of direction at the same magnitude counts.
 """
 @inline function drift_vecs!(buf::AbstractMatrix, intra::AbstractIntraDrift, nframes::Int)
     f1 = 1
@@ -351,10 +335,7 @@ end
 """
     max_drift_vec_delta(current, last)
 
-Max Euclidean norm of column-wise differences between two ndims × n_test_frames
-drift-vector matrices. Triggers a rebuild if this exceeds rebuild_threshold
-even when the scalar magnitude max_drift_magnitude is unchanged (e.g. rotation
-of the drift vector at the midpoint frame).
+Largest distance between the drift vectors of two such matrices, over their columns.
 """
 @inline function max_drift_vec_delta(current::AbstractMatrix{T}, last::AbstractMatrix{T}) where {T<:Real}
     max_delta = zero(T)

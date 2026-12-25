@@ -1,7 +1,7 @@
 # The reported entropy (`ub_entropy`: info.entropy, info.history, the :iterative stopping test)
 # with each localization's own term and the components' entropy per localization, and the
 # :iterative stopping test.
-using Test, SMLMDriftCorrection, SMLMSim, Random
+using Test, SMLMDriftCorrection, SMLMSim, Random, Logging
 
 const DC = SMLMDriftCorrection
 
@@ -126,25 +126,55 @@ end
 end
 
 @testset "Registered :iterative keeps the intra models with the lower entropy when a pass raises it" begin
-    # Three simulated 500-frame datasets (Nmer2D, k_on 0.08) with a degree-2 drift of scale 0.035.
-    # The second pass raises the entropy. Its inter shifts stand, and its intra models are kept
-    # only if they lower the entropy at those shifts; here they do not, so the first pass's
-    # intra models are returned. The
-    # existing degree-0 test never reaches this choice, since its two intra models are equal.
-    Random.seed!(5)
-    (truth, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 3,
-            nframes = 500, framerate = 50.0, ndims = 2, zrange = [0.0, 1.0]);
-        pattern = Nmer2D(n = 4, d = 0.2),
-        molecule = GenericFluor(photons = 5000.0, k_on = 0.08, k_off = 50.0),
-        camera = IdealCamera(1:32, 1:32, 0.1))
-    Random.seed!(105)
-    drift = DC.LegendrePolynomial(truth; degree = 2, initialize = "random", rscale = 0.035)
-    s = DC.applydrift(truth, drift)
-    (_, info) = @test_logs (:info, r"raised the entropy .* intra model with the lower entropy") match_mode = :any driftcorrect(s;
-        quality = :iterative, maxn = 30, verbose = 1)
-    @test info.converged
-    @test info.entropy ≈ info.history[end] rtol = 1e-12
-    @test info.entropy ≈ -0.13182305 atol = 1e-6
+    # Simulated inputs of three 500-frame datasets with few localizations and a degree-2 drift. The
+    # :singlepass result is continued one pass at a time (convergence_tol = Inf) until a pass raises
+    # the entropy. That pass's inter shifts stand, and of the intra models before it and its own the
+    # ones with the lower entropy at those shifts are kept. The degree-0 test above never reaches
+    # this choice, since its two intra models are equal.
+    raised = 0
+    for seed in (1, 3, 5)
+        Random.seed!(seed)
+        (truth, _) = simulate(StaticSMLMConfig(; density = 5.0, σ_psf = 0.13, minphotons = 50, ndatasets = 3,
+                nframes = 500, framerate = 50.0, ndims = 2, zrange = [0.0, 1.0]);
+            pattern = Nmer2D(n = 4, d = 0.2),
+            molecule = GenericFluor(photons = 5000.0, k_on = 0.08, k_off = 50.0),
+            camera = IdealCamera(1:32, 1:32, 0.1))
+        Random.seed!(seed + 100)
+        s = DC.applydrift(truth, DC.LegendrePolynomial(truth; degree = 2, initialize = "random", rscale = 0.035))
+        (_, info) = driftcorrect(s; maxn = 30)
+        before = info.model
+        found = false
+        for _ in 1:8
+            before = deepcopy(info.model)
+            log = IOBuffer()
+            (_, info) = with_logger(ConsoleLogger(log)) do
+                driftcorrect(s, info; max_iterations = 1, convergence_tol = Inf, maxn = 30, verbose = 1)
+            end
+            found = occursin("raised the entropy", String(take!(log)))
+            found && break
+        end
+        found || continue
+        raised += 1
+        # the intra models of that pass, made as the pass makes them
+        after = deepcopy(before)
+        full = DC.correctdrift(s, before)
+        x_all, σ_all = DC._coordinates(full.emitters, 2)
+        for n in 1:3
+            DC.findintra!(after.intra[n], DC.apply_inter_only(s, before), n, 30; skip_init = true,
+                ref_coords = (; x_all, σ_all, ds_all = [e.dataset for e in full.emitters], exclude_dataset = n))
+        end
+        entropies = map((before, after)) do m
+            for n in 1:3
+                m.inter[n].dm .= info.model.inter[n].dm
+            end
+            DC._compute_entropy(DC.correctdrift(s, m), 30)
+        end
+        kept = entropies[1] < entropies[2] ? before : after
+        @test info.converged
+        @test info.entropy ≈ minimum(entropies) rtol = 1e-9
+        @test all(info.model.intra[n].dm[d].coefficients ≈ kept.intra[n].dm[d].coefficients for n in 1:3, d in 1:2)
+    end
+    @test raised > 0
 end
 
 @testset "Continuation compares each pass with its own starting entropy" begin

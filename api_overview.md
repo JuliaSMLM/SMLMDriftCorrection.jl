@@ -366,7 +366,7 @@ Per-dataset constant shift for inter-dataset alignment.
 entropy_HD(σ_x::Vector, σ_y::Vector) -> Real
 entropy_HD(σ_x::Vector, σ_y::Vector, σ_z::Vector) -> Real
 ```
-Drift-independent first term of the intra cost, from localization uncertainties only: the sum over localizations of `½ log(2πe) + ½ Σ_k log σ_k` (not the full component entropy H_i, and not what `info.entropy` reports, which is per localization).
+A drift-independent constant from localization uncertainties only, which the overlap arbiter's costs carry: the sum over localizations of `½ log(2πe) + ½ Σ_k log σ_k` (not the full component entropy H_i, and not what `info.entropy` reports, which is per localization).
 
 ### ub_entropy
 ```julia

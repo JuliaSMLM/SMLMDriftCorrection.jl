@@ -75,7 +75,20 @@ end
     G = zeros(2, 2)
     DC.neighbor_cost!(G, q, θ)
     G .+= 2 * pull.weight .* pull.Φ .* (θ' * pull.Φ .- pull.target)'
-    @test maximum(abs, G) < 1e-2            
-    @test DC.neighbor_cost!(nothing, q, θ) <= DC.neighbor_cost!(nothing, q, zeros(2, 2)) +
-          pull.weight * sum(abs2, pull.target)
+    @test maximum(abs, G) < 1e-2
+    penalized(t) = DC.neighbor_cost!(nothing, q, t) + pull.weight * sum(abs2, t' * pull.Φ .- pull.target)
+    @test penalized(θ) < penalized(zeros(2, 2))
+end
+
+@testset "Cubic drifts that agree at the first, middle and last frames are not one drift" begin
+    # P_1 - P_3 is 0 at t = -1, 0 and 1 and reaches 0.96 between: `moved` cannot see it.
+    n = 40
+    t = range(-1, 1; length = n)
+    basis(t) = [t (3t^2 - 1) / 2 (5t^3 - 3t) / 2]'
+    q = DC.NeighborSum(rand(MersenneTwister(1), 2, n), fill(0.01, 2, n), reduce(hcat, basis.(t)), 10; own = true,
+                       Φ_test = reduce(hcat, basis.((-1.0, 0.0, 1.0))))
+    a, b = zeros(3, 2), [0.1 0.0; 0.0 0.0; -0.1 0.0]
+    @test DC.moved(q, a, b) < 1e-12
+    @test DC._same_fit(a, zeros(3, 2))
+    @test !DC._same_fit(a, b)
 end
