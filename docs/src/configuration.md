@@ -103,14 +103,14 @@ info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false, if 
 
 ### Check of the Corrected Data
 
-Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset is cut into slices of at least 200 localizations, consecutive in time (up to 8 per dataset or chunk), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison the same dataset is dealt into groups of the same size that are spread evenly over its frames, whose shifts show what arises by chance.
+Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset is cut into slices of at least 200 localizations, consecutive in time (up to 8 per dataset or chunk, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison the same dataset is dealt into groups of the same size that are spread evenly over its frames, whose shifts show what arises by chance.
 
 A warning names the worst slice when its shift is over 15 nm and over twice the chance level. There are two usual reasons:
 
 - the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
 - the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.
 
-Partners are looked for within 1 μm along x and y, so a slice farther off is reported with some other large shift. `slice_error` is `NaN` with fewer than about 400 localizations. In 3D the check covers x and y, not z.
+Partners are looked for within 1 μm along x and y, so a slice farther off is reported with some other large shift. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. `slice_error` is `NaN` with fewer than about 400 localizations. In 3D the check covers x and y, not z.
 
 ### Drift Trajectory
 

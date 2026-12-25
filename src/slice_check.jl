@@ -21,8 +21,9 @@ const _SLICE_PAIRS = 1_000_000
 Compare every time slice of a corrected `smld` with all other localizations, in x and y.
 A slice holds at least `_SLICE_MIN_LOCS` localizations of one dataset, consecutive in time;
 a dataset, or a chunk of one (`parts` per dataset), gives up to 8 slices, fewer (at least 2)
-where that makes over 200 in all. A slice's shift is where the differences between its
-localizations and all others pile up (`_partner_shift`): zero after a right correction.
+where that makes over 400 in all. A slice's shift is where the differences between its
+localizations and all others pile up (`_partner_shift`): zero after a right correction. It is
+the shift of the slice's larger part: one off by a small part of its frames does not show it.
 
 - `largest`: the largest slice shift (μm)
 - `chance`: the shift (μm) that arises without any drift: the same dataset is dealt into as
@@ -46,7 +47,7 @@ function _slice_check(smld::SMLD; parts::Int = 1)
     slices = Vector{Int}[]
     mixed = Vector{Int}[]
     mixed_datasets = Int[]
-    most = parts * clamp(200 ÷ (smld.n_datasets * parts), 2, 8)
+    most = parts * clamp(400 ÷ (smld.n_datasets * parts), 2, 8)
     for (d, I) in enumerate(of_dataset)
         length(I) >= _SLICE_MIN_LOCS || continue
         sort!(I; by = i -> emitters[i].frame)
@@ -197,7 +198,7 @@ function _warn_slices(check)
     @warn("SMLMDriftCorrection: after the correction, $(length(off)) of $(length(check.slices)) time slices lie " *
           "more than $(nm(limit)) nm from the rest of the data. The worst is dataset $(worst.dataset), frames $(worst.frames): " *
           "$(nm(check.largest)) nm (by chance: $(nm(check.chance)) nm). The drift is not one the fitted polynomials follow, " *
-          "or the stage jumped. For one long movie, fit it in chunks (dataset_mode=:continuous with chunk_frames " *
-          "or n_chunks). All slices: info.slices")
+          "or the stage jumped. Fit one long movie in chunks, or in shorter ones (dataset_mode=:continuous with " *
+          "chunk_frames or n_chunks); split the data at a jump. All slices: info.slices")
     return nothing
 end
