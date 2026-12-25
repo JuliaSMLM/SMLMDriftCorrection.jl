@@ -65,7 +65,7 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `backend::Symbol`: Computation backend (`:cpu`)
 - `iterations::Int`: Iterations completed (0 for `:fft`, 1 for `:singlepass`)
 - `converged::Bool`: Whether convergence was achieved
-- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper); already per localization, not a sum over them
+- `entropy::Float64`: Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets); already per localization, not a sum over them
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, each per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)

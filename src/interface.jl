@@ -51,7 +51,7 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `backend`: Computation backend (`:cpu`)
 - `iterations`: Number of iterations completed
 - `converged`: Whether convergence was achieved
-- `entropy`: Final entropy bound per localization, in nats (lower is sharper)
+- `entropy`: Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets)
 - `history`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 
@@ -274,8 +274,9 @@ Pass the original, uncorrected `smld`. Continuation reuses the original run's
 `dataset_mode` and chunking, including for chunked continuous results.
 Corrections preserve the input's dataset and frame numbering. The returned `history` and
 `iterations` describe this call: the history starts at the entropy of the model it was given,
-on this input and `maxn`, counted as the first iteration. Continuation fits all localizations,
-so `roi_indices` is `nothing`.
+on this input and `maxn`, counted as the first iteration. A `:fft` result holds no drift within
+the datasets, so its continuation begins with the fits of `:singlepass`, and the history starts
+after them. Continuation fits all localizations, so `roi_indices` is `nothing`.
 
 # Keyword Arguments
 - `dataset_mode=info.dataset_mode`: Dataset mode (`:registered` or `:continuous`)
@@ -349,10 +350,19 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     # a fresh run counts its singlepass start. Appending to the previous history mixed entropies
     # of other data or another maxn into one series (a maxn 1 -> 100 continuation showed a pass
     # that raised the entropy as a fall).
+    warned = fill(false, smld_work.n_datasets)
+
+    # A :fft result holds no drift within the datasets. The iterations fit it against all datasets
+    # from the current model only, a start that reaches no more than a small drift, so the
+    # :singlepass fits, which also start from coarse ones, come first.
+    if model.intra[1].dm[1].degree > 0 &&
+       all(iszero, (c for intra in model.intra for p in intra.dm for c in p.coefficients))
+        _driftcorrect_singlepass!(model, smld_work, dataset_mode, maxn, verbose; skip_init=true, warned)
+    end
     iter_result = _driftcorrect_iterate!(model, smld_work, dataset_mode, maxn, max_iterations,
                                           convergence_tol, verbose,
                                           1, Float64[];
-                                          warned=fill(false, smld_work.n_datasets))
+                                          warned)
 
     # Apply corrections
     smld_corrected = _apply_final_corrections(smld, smld_work, model, chunk_info, dataset_mode)
