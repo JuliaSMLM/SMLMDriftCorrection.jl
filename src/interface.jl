@@ -59,8 +59,8 @@ Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 A warning is logged when a time slice lies more than 15 nm, and more than twice what arises by
 chance, from the rest of the corrected data: the drift is not one the fitted polynomials follow,
 or the stage jumped. A long movie then needs chunks (`dataset_mode=:continuous` with
-`chunk_frames` or `n_chunks`). Another warning is logged when a dataset or chunk holds fewer than
-200 localizations, too few for this check.
+`chunk_frames` or `n_chunks`). Another warning is logged for what this check cannot judge: a
+dataset or chunk with fewer than 200 localizations, and a slice without partners in the rest.
 
 # Errors
 A cross-correlation that fails in the FFT logs an `@error` line and stops the call
@@ -257,8 +257,8 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     # and where a dataset or chunk holds too few localizations to tell
     parts = Int[e.dataset for e in smld_work.emitters]
     check = _slice_check(smld_corrected, parts)
-    _warn_slices(check)
-    _warn_sparse([count(==(p), parts) for p in 1:smld_work.n_datasets], !isnan(check.largest))
+    _warn_slices(check, quality)
+    _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
 
@@ -401,8 +401,8 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     # and where a dataset or chunk holds too few localizations to tell
     parts = Int[e.dataset for e in smld_work.emitters]
     check = _slice_check(smld_corrected, parts)
-    _warn_slices(check)
-    _warn_sparse([count(==(p), parts) for p in 1:smld_work.n_datasets], !isnan(check.largest))
+    _warn_slices(check, :iterative)
+    _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
 

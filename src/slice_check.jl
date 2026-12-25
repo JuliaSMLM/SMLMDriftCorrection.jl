@@ -15,6 +15,9 @@ const _SLICE_BIN = 0.010
 "Its multiples modulo 1 spread any run of consecutive integers evenly over [0, 1)."
 const _GOLDEN = (sqrt(5) - 1) / 2
 
+"Height of a slice's peak above its background, in units of the noise, below which it does not count (`_clear_peak`)."
+const _SLICE_PEAK = 6.0
+
 "Pairs of localizations that are enough for one slice's shift (`_partner_shift`)."
 const _SLICE_PAIRS = 1_000_000
 
@@ -25,7 +28,7 @@ Compare every time slice of a corrected `smld` with all other localizations, in 
 `parts[i]` numbers the piece whose drift was fitted by itself (a dataset, or a chunk of one)
 that holds localization `i`. A piece gives up to 8 slices, fewer (at least 2) where that makes
 over 400 in all, each of at least `_SLICE_MIN_LOCS` localizations consecutive in time; a piece
-with fewer localizations gives none (`_warn_sparse`). A slice's shift is where the differences
+with fewer localizations gives none (`_warn_unchecked`). A slice's shift is where the differences
 between its localizations and all others pile up (`_partner_shift`): zero after a right
 correction. It is the shift of the slice's larger part: one off by a small part of its frames
 does not show it.
@@ -34,9 +37,10 @@ does not show it.
 - `chance`: the shift (μm) that arises without any drift: the largest distance from their
   median of the shifts of as many groups, each as large as the smallest slice and spread
   evenly over all the data
-- `slices`: the slices (`TimeSlice`); one without any partner in range has shift `NaN`
+- `slices`: the slices (`TimeSlice`); one that finds no partners in range has shift `NaN`
 
-`largest` and `chance` are `NaN` where the data hold too few localizations for two slices.
+`largest` and `chance` are `NaN` where the data hold too few localizations for two slices, or
+where fewer than half of the slices find partners: hardly any molecule is then seen again.
 """
 function _slice_check(smld::SMLD, parts::Vector{Int})
     emitters = smld.emitters
@@ -72,10 +76,11 @@ function _slice_check(smld::SMLD, parts::Vector{Int})
     found = [TimeSlice((emitters[I[1]].dataset, emitters[I[1]].frame:emitters[I[end]].frame, length(I), s...))
              for (I, s) in zip(slices, shifts)]
     seen = filter(s -> !isnan(s[1]), shifts[(m + 1):end])
-    length(seen) >= 2 || return (largest = NaN, chance = NaN, slices = found)
+    judged = count(s -> !isnan(s.x), found)
+    length(seen) >= 2 && 2 * judged >= m || return (largest = NaN, chance = NaN, slices = found)
     cx, cy = median(first.(seen)), median(last.(seen))
     chance = maximum(hypot(sx - cx, sy - cy) for (sx, sy) in seen)
-    largest = maximum((hypot(s.x, s.y) for s in found if !isnan(s.x)); init = 0.0)
+    largest = maximum(hypot(s.x, s.y) for s in found if !isnan(s.x))
     return (largest = largest, chance = chance, slices = found)
 end
 
@@ -111,13 +116,13 @@ end
 """
     _partner_shift(group, emitters, density, partners) -> (x, y)
 
-Shift (μm) of the localizations `group` from all others: the
-peak of the histogram of position differences up to `_SLICE_RANGE` along x and y, smoothed
-by 20 nm. A site localized many times within the group counts as about `_CC_MAXCOUNT`
+Shift (μm) of the localizations `group` from all others: the peak of the histogram of
+position differences up to `_SLICE_RANGE` along x and y, smoothed by 20 nm. A site localized many times within the group counts as about `_CC_MAXCOUNT`
 localizations, as among the `partners`, so neither one bright site nor scattered false
 localizations decide the peak. The group's localizations are taken in up to five passes of
 about 100, each spread evenly over it, until `_SLICE_PAIRS` pairs are counted: dense data
-need no more. `NaN`s without any partner in range.
+need no more. `NaN`s where no peak stands out (`_clear_peak`): no molecule of the group is
+seen again in the others, or only farther off.
 """
 function _partner_shift(group::Vector{Int}, emitters, density::Vector{Float64}, partners::_Partners)
     in_group = falses(length(emitters))
@@ -148,13 +153,34 @@ function _partner_shift(group::Vector{Int}, emitters, density::Vector{Float64}, 
         end
         pairs >= _SLICE_PAIRS && break
     end
-    kernel = [exp(-0.5 * (k * _SLICE_BIN / 0.020)^2) for k in -6:6]
-    H = _smooth(_smooth(H, kernel)', kernel)'
+    return _clear_peak(_blur(H, 2), c)
+end
+
+"""
+    _clear_peak(H, c) -> (x, y)
+
+Position (μm, from bin `c`, `c`) of the highest point of the histogram `H`, or `NaN`s where it
+does not stand out: less than `_SLICE_PEAK` times the noise above `H` blurred by 100 nm. The
+blurred `H` is the smooth background of a dense sample, whose own outline the differences
+follow; the noise is the spread of what is left farther than 100 nm from the peak.
+"""
+function _clear_peak(H::Matrix{Float64}, c::Int)
     peak, at = findmax(@view H[2:(end - 1), 2:(end - 1)])
     peak > 0 || return (NaN, NaN)
     a, b = at[1] + 1, at[2] + 1
+    rest = H .- _blur(H, 10)
+    far = [rest[i, j] for j in axes(H, 2) for i in axes(H, 1) if hypot(i - a, j - b) > 10]
+    noise = max(1.4826 * median(abs.(far)), std(far) / 3)       # few large bins raise only the second
+    rest[a, b] >= _SLICE_PEAK * noise || return (NaN, NaN)
     return (_SLICE_BIN * (a - c + peak_offset_3pt(H[a - 1, b], H[a, b], H[a + 1, b])),
             _SLICE_BIN * (b - c + peak_offset_3pt(H[a, b - 1], H[a, b], H[a, b + 1])))
+end
+
+"`H` averaged with Gaussian weights of standard deviation `sd` bins; the weights within `H` sum to 1."
+function _blur(H::Matrix{Float64}, sd::Int)
+    kernel = [exp(-0.5 * (k / sd)^2) for k in (-3 * sd):(3 * sd)]
+    inside = vec(_smooth(ones(size(H, 1), 1), kernel))
+    return permutedims(_smooth(permutedims(_smooth(H, kernel)), kernel)) ./ (inside .* inside')
 end
 
 "Columns of `H` convolved with the odd-length `kernel`; beyond the edges `H` counts as zero."
@@ -168,41 +194,53 @@ function _smooth(H::AbstractMatrix{Float64}, kernel::Vector{Float64})
 end
 
 """
-    _warn_slices(check)
+    _warn_slices(check, quality)
 
 Warn when the largest slice shift of a finished correction (`_slice_check`) is over
 `_SLICE_LIMIT` and over twice what arises by chance: part of the data then lies beside the
 rest, although the fit converged.
 """
-function _warn_slices(check)
+function _warn_slices(check, quality::Symbol)
     limit = max(_SLICE_LIMIT, 2 * check.chance)
     check.largest > limit || return nothing       # false also for NaN
     off = [s for s in check.slices if hypot(s.x, s.y) > limit]
     worst = argmax(s -> hypot(s.x, s.y), off)
     nm(v) = round(Int, 1000 * v)
+    why = quality == :fft ?
+        "quality=:fft corrects no drift within a dataset; use :singlepass or :iterative for that" :
+        "The drift is not one the fitted polynomials follow, or the stage jumped. Fit one long movie in " *
+        "chunks, or in shorter ones (dataset_mode=:continuous with chunk_frames or n_chunks); split the data at a jump"
     @warn("SMLMDriftCorrection: after the correction, $(length(off)) of $(length(check.slices)) time slices lie " *
           "more than $(nm(limit)) nm from the rest of the data. The worst is dataset $(worst.dataset), frames $(worst.frames): " *
-          "$(nm(check.largest)) nm (by chance: $(nm(check.chance)) nm). The drift is not one the fitted polynomials follow, " *
-          "or the stage jumped. Fit one long movie in chunks, or in shorter ones (dataset_mode=:continuous with " *
-          "chunk_frames or n_chunks); split the data at a jump. All slices: info.slices")
+          "$(nm(check.largest)) nm (by chance: $(nm(check.chance)) nm). $why. All slices: info.slices")
     return nothing
 end
 
 """
-    _warn_sparse(counts, checked)
+    _warn_unchecked(counts, check)
 
-Warn when pieces fitted by themselves (datasets, or chunks; `counts` localizations each) hold
-fewer than `_SLICE_MIN_LOCS`, or when the data give no two slices to compare (`checked` is
-`false`): the check then says nothing about them, and a fit on so few localizations can end
-micrometers off with `converged = true`. Pieces without localizations are not counted.
+Warn about what the check (`_slice_check`) cannot judge: pieces fitted by themselves (datasets,
+or chunks; `counts` localizations each) with fewer than `_SLICE_MIN_LOCS`, on which a fit can
+end micrometers off with `converged = true`, and slices that find no partners among the other
+localizations. Pieces without localizations are not counted.
 """
-function _warn_sparse(counts::Vector{Int}, checked::Bool)
+function _warn_unchecked(counts::Vector{Int}, check)
     counts = filter(>(0), counts)
+    isempty(counts) && return nothing
     few = count(<(_SLICE_MIN_LOCS), counts)
-    (few > 0 || !checked) && !isempty(counts) || return nothing
-    @warn("SMLMDriftCorrection: too few localizations to check the correction: $few of $(length(counts)) datasets or " *
-          "chunks hold fewer than $_SLICE_MIN_LOCS (the fewest $(minimum(counts)), in all $(sum(counts))). A drift fitted to so few " *
-          "can be wrong by micrometers without another sign. Use fewer chunks (at least about 500 " *
-          "localizations each) or a lower degree, and compare the result with the uncorrected data")
+    if few > 0 || isempty(check.slices)
+        @warn("SMLMDriftCorrection: too few localizations to check the correction: $few of $(length(counts)) datasets or " *
+              "chunks hold fewer than $_SLICE_MIN_LOCS (the fewest $(minimum(counts)), in all $(sum(counts))). A drift fitted to so few " *
+              "can be wrong by micrometers without another sign. Use fewer chunks (at least about 500 " *
+              "localizations each) or a lower degree, and compare the result with the uncorrected data")
+    end
+    alone = count(s -> isnan(s.x), check.slices)
+    if alone > 0
+        first_alone = check.slices[findfirst(s -> isnan(s.x), check.slices)]
+        @warn("SMLMDriftCorrection: $alone of $(length(check.slices)) time slices cannot be checked (the first: dataset " *
+              "$(first_alone.dataset), frames $(first_alone.frames)): their localizations have no partners among the others within " *
+              "$(round(Int, _SLICE_RANGE)) μm. Either hardly any molecule is seen again, and the drift cannot be measured from these " *
+              "data, or these slices lie farther off")
+    end
     return nothing
 end

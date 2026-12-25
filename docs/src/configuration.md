@@ -110,7 +110,7 @@ A warning names the worst slice when its shift is over 15 nm and over twice the 
 - the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
 - the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.
 
-Partners are looked for within 1 μm along x and y, so a slice farther off is reported with some other large shift. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. `slice_error` is `NaN` where the data give no two slices. In 3D the check covers x and y, not z.
+Partners are looked for within 1 μm along x and y. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. Slices without partners among the others are named too: hardly any molecule is seen again there, or the slice lies farther off. `slice_error` is `NaN` where the data give no two slices, or fewer than half of them find partners. With `quality=:fft`, which corrects no drift within a dataset, the warning says that instead. In 3D the check covers x and y, not z.
 
 ### Drift Trajectory
 

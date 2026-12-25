@@ -85,7 +85,7 @@ AlignInfo <: AbstractSMLMInfo (output struct with shifts, transforms, timing)
 - `costfuns.jl`: `NeighborState`, adaptive entropy cost functions
 - `cost_entropy.jl`: Entropy calculations (KL divergence, `entropy_HD`, `ub_entropy`)
 - `utilities.jl`: `filter_emitters()`, `chunk_smld()`, `drift_trajectory()`
-- `slice_check.jl`: Check of a finished correction, run by both `driftcorrect` methods (`_slice_check`: every time slice against all other localizations by a histogram of position differences, and groups spread evenly over the data for the chance level; `_warn_slices`; `_warn_sparse` for datasets or chunks with too few localizations to check)
+- `slice_check.jl`: Check of a finished correction, run by both `driftcorrect` methods (`_slice_check`: every time slice against all other localizations by a histogram of position differences, and groups spread evenly over the data for the chance level; `_warn_slices`; `_warn_unchecked` for datasets or chunks with too few localizations to check and slices without partners)
 - `crosscorr.jl`: Cross-correlation helpers (`findshift` with optional `maxcount` bin cap, `histimage2D`, `crosscorr2D`; `_shared_cc_roi` builds the histogram ROI: camera field in x/y, both SMLDs' z range padded by three bins in 3D; 3D correlations run in single precision)
 - `roi_selection.jl`: Auto-ROI subsampling (`calculate_n_locs_required`, `find_dense_roi`)
 - `affine.jl`: Affine (similarity) transform functions: `apply_affine_2d/3d`, `correct_affine_2d/3d`, `apply_affine_transform!`

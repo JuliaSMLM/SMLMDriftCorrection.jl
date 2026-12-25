@@ -33,7 +33,7 @@ end
 
 shift(slice) = hypot(slice.x, slice.y)
 check_of(s) = DC._slice_check(s, [e.dataset for e in s.emitters])
-warns(check) = (logger = Test.TestLogger(); with_logger(() -> DC._warn_slices(check), logger); length(logger.logs) == 1)
+warns(check) = (logger = Test.TestLogger(); with_logger(() -> DC._warn_slices(check, :singlepass), logger); length(logger.logs) == 1)
 
 @testset "Slices of data without drift agree; a part that lies beside the rest is found" begin
     for seed in 1:3
@@ -74,9 +74,10 @@ end
     @test 400 < length(s.emitters) < 1000
     @test_logs (:warn, r"too few localizations to check the correction: 8 of 8") match_mode = :any driftcorrect(s;
         dataset_mode = :continuous, n_chunks = 8, degree = 1)
-    @test_logs min_level = Logging.Warn DC._warn_sparse([0, 200, 300], true)
-    @test_logs (:warn, r"1 of 2 datasets or chunks hold fewer than 200") DC._warn_sparse([0, 199, 300], true)
-    @test_logs (:warn, r"too few localizations") DC._warn_sparse([300], false)
+    judged = check_of(hexamers(1))
+    @test_logs min_level = Logging.Warn DC._warn_unchecked([0, 200, 300], judged)
+    @test_logs (:warn, r"1 of 2 datasets or chunks hold fewer than 200") DC._warn_unchecked([0, 199, 300], judged)
+    @test_logs (:warn, r"too few localizations") DC._warn_unchecked([300], (largest = NaN, chance = NaN, slices = DC.TimeSlice[]))
 end
 
 @testset "Slices end where chunks end" begin
@@ -85,6 +86,36 @@ end
     check = DC._slice_check(moved(s, (d, t) -> 0.25 < t <= 0.5 ? (0.0, 0.06) : (0.0, 0.0)), parts)
     @test all(cld(4 * first(q.frames), s.n_frames) == cld(4 * last(q.frames), s.n_frames) for q in check.slices)
     @test all((shift(q) > 0.03) == (1000 < first(q.frames) <= 2000) for q in check.slices)
+end
+
+@testset "Molecules seen in one event only: no shift is made up" begin
+    # No molecule is in two slices, so nothing can be compared and no slice may be called shifted
+    for seed in 1:3
+        Random.seed!(seed)
+        (s, _) = simulate(StaticSMLMConfig(; density = 20.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1,
+                nframes = 4000, framerate = 50.0, ndims = 2);
+            pattern = Nmer2D(n = 1, d = 0.0), molecule = GenericFluor(photons = 2.0e4, k_on = 0.02, k_off = 5.0),
+            camera = IdealCamera(1:100, 1:100, 0.1))
+        sort!(s.emitters; by = e -> e.frame)
+        last_frame = Dict{Int, Int}()
+        filter!(s.emitters) do e
+            first_event = get(last_frame, e.track_id, e.frame - 1) == e.frame - 1
+            first_event && (last_frame[e.track_id] = e.frame)
+            return first_event
+        end
+        check = check_of(s)
+        @test isnan(check.largest) && !isempty(check.slices)
+        @test !warns(check)
+        @test_logs (:warn, r"time slices cannot be checked") DC._warn_unchecked([length(s.emitters)], check)
+    end
+end
+
+@testset "quality=:fft: the warning names the tier, not the polynomials" begin
+    s = moved(hexamers(9; density = 1.0, ndatasets = 2, nframes = 2000), (d, t) -> (0.08 * t, 0.0))
+    (_, info) = @test_logs (:warn, r":fft corrects no drift within a dataset") match_mode = :any driftcorrect(s; quality = :fft)
+    @test info.slice_error > 0.015
+    (_, info) = @test_logs min_level = Logging.Warn driftcorrect(s)
+    @test info.slice_error < 0.015
 end
 
 @testset "driftcorrect warns when the polynomial cannot follow the movie, and not in chunks" begin
