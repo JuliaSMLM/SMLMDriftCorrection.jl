@@ -100,7 +100,7 @@ This fits one ``n``-th order Legendre polynomial per spatial dimension to captur
 For long acquisitions, a single polynomial may not capture complex drift patterns or may become numerically unstable at high degree. The data is arbitrarily split into temporal chunks, each fit with its own polynomial:
 
 ```julia
-config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
+config = DriftConfig(dataset_mode=:continuous, chunk_frames=2500)
 (smld_corrected, info) = driftcorrect(smld, config)
 ```
 

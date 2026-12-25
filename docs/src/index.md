@@ -146,7 +146,7 @@ config = DriftConfig(dataset_mode=:continuous)
 (smld_corrected, info) = driftcorrect(smld, config)
 
 # With chunking for finer-grained correction
-config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
+config = DriftConfig(dataset_mode=:continuous, chunk_frames=2500)
 (smld_corrected, info) = driftcorrect(smld, config)
 ```
 
@@ -164,6 +164,8 @@ info.shifts  # [zeros(2), [dx, dy]]
 Use `transform=:affine` for a 2D affine correction. `info.transforms` then holds similarity approximations; `info.diagnostic` holds the exact affine coefficients and global shifts. See [`align_smld`](@ref) for requirements.
 
 ### Residual Drift Diagnostics
+
+`driftcorrect` compares every time slice of the corrected data with all other localizations, stores the largest shift in `info.slice_error`, and logs a warning when part of the data lies beside the rest, or when a dataset or chunk holds too few localizations to tell. See [Check of the Corrected Data](@ref).
 
 `driftcorrect` returns position-frame correlation diagnostics in `info.residual_correlation`, with per-dataset summaries and an inter-dataset check. Use [`position_frame_correlation`](@ref) to compute these diagnostics directly on any SMLD:
 

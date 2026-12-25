@@ -83,7 +83,7 @@ arguments; all fields have sensible defaults.
 | Field | Default | Description |
 |:------|:--------|:------------|
 | `quality` | `:singlepass` | Quality tier: `:fft`, `:singlepass`, or `:iterative` |
-| `degree` | `2` | Legendre polynomial degree for intra-dataset drift |
+| `degree` | `2` | Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie |
 | `dataset_mode` | `:registered` | Inter-dataset algorithm: `:registered` (CC-primary) or `:continuous` (consecutive-chunk CC); `quality=:fft` ignores it except that chunking needs `:continuous` |
 | `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, the last taking the remainder. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning |
 | `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames); same restriction |
@@ -130,6 +130,9 @@ julia> config.convergence_tol
     shift_scale::Float64 = 1.0
 end
 
+"One time slice of a corrected dataset and its shift (`x`, `y`, μm) from all other localizations (`DriftInfo.slices`)."
+const TimeSlice = @NamedTuple{dataset::Int, frames::UnitRange{Int}, n_locs::Int, x::Float64, y::Float64}
+
 """
     DriftInfo <: AbstractSMLMInfo
 
@@ -140,10 +143,10 @@ Supports warm start via `info.model`.
 - `model::LegendrePolynomial`: Fitted drift model (intra + inter)
 - `elapsed_s::Float64`: Wall time in seconds
 - `backend::Symbol`: Computation backend (`:cpu`)
-- `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative); a continuation (`driftcorrect(smld, info)`) counts the model it was given as 1 and adds its kept passes
+- `iterations::Int`: Number of iterations completed (0 for :fft, 1 for :singlepass, N for :iterative); a continuation (`driftcorrect(smld, info)`) counts its starting model as 1 and adds its kept passes
 - `converged::Bool`: Whether convergence criterion was met (always true for :fft/:singlepass)
 - `entropy::Float64`: Final entropy bound after correction, per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets): the mean entropy of the localizations' Gaussians minus the mean neighbor term (see the theory page)
-- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`), each on the data and `maxn` of the call (with `auto_roi`, on the region the fit used; `entropy` is on the corrected output); a continuation's history starts at the entropy of the model it was given; a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
+- `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`), each on the data and `maxn` of the call (with `auto_roi`, on the region the fit used; `entropy` is on the corrected output); a continuation's history starts at the entropy of the model it was given (of a `:fft` result, after the `:singlepass` fits that come first); a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used, including when the region leaves frames of a dataset without localizations and all localizations are fit, and for every continuation)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
 - `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
@@ -153,6 +156,9 @@ Supports warm start via `info.model`.
   - `intra_per_dataset`: vector of `(dataset, n_locs, corr_x, corr_y, corr_z)` — flag bad datasets
   - `inter`: `(corr_x, corr_y, corr_z)` — cross-dataset alignment quality
   Low values (~0.01) indicate drift is well-corrected; high values indicate residual drift.
+- `slice_error::Float64`: Largest shift (μm, in x and y) of a time slice of the corrected data from all other localizations. A slice holds at least 200 localizations of one dataset or chunk, consecutive in time; partners are looked for within 1 μm along x and y. A shift over 15 nm and over twice `slice_error_chance` logs a warning. `NaN` where the data hold too few localizations to judge. A dataset or chunk with fewer than 200 localizations is not checked, and a warning says so
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the size of the smallest slice spread evenly over all the data
+- `slices::Vector{TimeSlice}`: The slices, each `(dataset, frames, n_locs, x, y)` with its shift `x`, `y` in μm
 
 # Usage
 ```julia
@@ -183,19 +189,25 @@ info.residual_correlation.inter.corr_y                   # inter-dataset alignme
     dataset_mode::Symbol = :registered
     chunk_frames::Int = 0
     n_chunks::Int = 0
+    slice_error::Float64 = NaN
+    slice_error_chance::Float64 = NaN
+    slices::Vector{TimeSlice} = TimeSlice[]
 end
 
-# Preserve the original positional constructors with defaults for the new metadata.
+# The positional constructors of earlier versions, with and without the chunking fields; the
+# fields added since take their defaults.
 function DriftInfo(model, elapsed_s, backend, iterations, converged, entropy, history,
-                   roi_indices, residual_correlation)
+                   roi_indices, residual_correlation, dataset_mode = :registered,
+                   chunk_frames = 0, n_chunks = 0)
     return DriftInfo(; model, elapsed_s, backend, iterations, converged, entropy, history,
-                       roi_indices, residual_correlation)
+                       roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 function DriftInfo{M}(model, elapsed_s, backend, iterations, converged, entropy, history,
-                      roi_indices, residual_correlation) where {M<:AbstractIntraInter}
-    return DriftInfo{M}(model, elapsed_s, backend, iterations, converged, entropy, history,
-                        roi_indices, residual_correlation, :registered, 0, 0)
+                      roi_indices, residual_correlation, dataset_mode = :registered,
+                      chunk_frames = 0, n_chunks = 0) where {M<:AbstractIntraInter}
+    return DriftInfo{M}(; model, elapsed_s, backend, iterations, converged, entropy, history,
+                          roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 """

@@ -40,7 +40,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + drift corr
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `quality` | `:singlepass` | Quality tier (`:fft`, `:singlepass`, `:iterative`) |
-| `degree` | `2` | Legendre polynomial degree for intra-dataset drift |
+| `degree` | `2` | Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie |
 | `dataset_mode` | `:registered` | Multi-dataset handling (`:registered` or `:continuous`) |
 | `chunk_frames` | `0` | Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning) |
 | `n_chunks` | `0` | Alternative: number of chunks per dataset |
@@ -62,7 +62,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 
 **Quality tier guidance:** `:singlepass` works well for most data. Use `:fft` for fast previews (~10x faster, less accurate). Use `:iterative` when maximum accuracy is needed (iterates intra↔inter until convergence).
 
-**Dataset mode guidance:** Use `:registered` (default) when datasets are independent acquisitions of the same FOV. Use `:continuous` when data is one long acquisition split across files, with `chunk_frames=4000` for long acquisitions. The two modes run different inter-dataset algorithms; `quality=:fft` ignores `dataset_mode`.
+**Dataset mode guidance:** Use `:registered` (default) when datasets are independent acquisitions of the same FOV. Use `:continuous` when data is one long acquisition, in one file or split across files, with `chunk_frames` or `n_chunks` for a long one (at least about 500 localizations per chunk). The two modes run different inter-dataset algorithms; `quality=:fft` ignores `dataset_mode`.
 
 ## Output Format
 
@@ -79,6 +79,8 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.entropy` | Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets); already per localization, not a sum over them |
 | `info.history` | Entropy after the singlepass start and after each kept iteration, each per localization in nats like `info.entropy` (`:iterative` only; empty for `:fft` and `:singlepass`) |
 | `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
+| `info.slice_error` | Largest shift (μm) of a time slice of the corrected data from all other localizations; over 15 nm and over twice `info.slice_error_chance` (what arises by chance) logs a warning; `NaN` with too few localizations (a dataset or chunk with fewer than 200 logs a warning too) |
+| `info.slices` | Every slice and its shift: `(dataset, frames, n_locs, x, y)` |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation) |
 
 ## Algorithm Pipeline
