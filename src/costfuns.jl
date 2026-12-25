@@ -43,6 +43,27 @@ function NeighborState(N::Int, k::Int, rebuild_threshold::T, ndims::Int = 2) whe
 end
 
 """
+    _fill_others!(nbr, col, idx, self, k)
+
+Write into column `col` of `nbr` the first `k` indices of `idx` that are not `self`. A KNN query
+for `k + 1` neighbors of a point in the tree returns the point among them, but not necessarily
+first: when localizations coincide (zero distance ties) another one can come first, and dropping
+`idx[1]` would keep the query itself and lose a real neighbor. If more than `k + 1` points
+coincide the query may be missing from `idx`; the first `k` others are kept either way.
+"""
+@inline function _fill_others!(nbr::AbstractMatrix{Int}, col::Int, idx::AbstractVector{Int},
+                               self::Int, k::Int)
+    j = 0
+    @inbounds for c in idx
+        j == k && break
+        c == self && continue
+        j += 1
+        nbr[j, col] = c
+    end
+    return nbr
+end
+
+"""
     build_neighbors!(state, x, y)
 
 Build neighbor indices from 2D coordinates using KDTree.
@@ -61,13 +82,10 @@ function build_neighbors!(state::NeighborState{T}, x::Vector{T}, y::Vector{T}) w
     end
 
     kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, k + 1, true)  # k+1 because first is self
+    idxs, _ = knn(kdtree, data, k + 1, true)  # k + 1: the query is among them
 
     @inbounds for i in 1:N
-        idx_i = idxs[i]
-        for j in 1:k
-            state.neighbor_indices[j, i] = idx_i[j+1]  # skip self at index 1
-        end
+        _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
     end
 
     state.rebuild_count += 1
@@ -96,10 +114,7 @@ function build_neighbors!(state::NeighborState{T}, x::Vector{T}, y::Vector{T}, z
     idxs, _ = knn(kdtree, data, k + 1, true)
 
     @inbounds for i in 1:N
-        idx_i = idxs[i]
-        for j in 1:k
-            state.neighbor_indices[j, i] = idx_i[j+1]
-        end
+        _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
     end
 
     state.rebuild_count += 1
@@ -204,13 +219,15 @@ function maybe_rebuild_neighbors!(state::NeighborState{T},
 end
 
 # ============================================================================
-# Adaptive Entropy cost functions (self-excluded neighbor indices)
+# Adaptive Entropy cost functions (neighbor indices exclude self; the intra sums add the
+# localization's own term through _logsumexp_self)
 # ============================================================================
 
 """
-    entropy1_2D_adaptive(neighbor_indices, x, y, σ_x, σ_y, kldiv; divmethod)
+    entropy1_2D_adaptive(neighbor_indices, k, x, y, σ_x, σ_y, kldiv)
 
-Compute entropy using pre-computed neighbor indices (self excluded).
+Compute entropy using pre-computed neighbor indices (self excluded from the indices; its
+term, exp(0) = 1, is added by `_logsumexp_self`).
 Uses matrix-stored neighbor indices (k × N) and pre-allocated kldiv buffer.
 """
 function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
@@ -223,7 +240,7 @@ function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
         return entropy_HD(σ_x, σ_y)
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N
@@ -235,14 +252,14 @@ function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
             kldiv[j] = -divKL_2D(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
         end
 
-        out += _logsumexp(kldiv, k) - log_k
+        out += _logsumexp_self(kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x, σ_y) - out / N
 end
 
 """
-    entropy1_3D_adaptive(neighbor_indices, k, x, y, z, σ_x, σ_y, σ_z, kldiv; divmethod)
+    entropy1_3D_adaptive(neighbor_indices, k, x, y, z, σ_x, σ_y, σ_z, kldiv)
 
 3D version of entropy1_2D_adaptive.
 """
@@ -256,7 +273,7 @@ function entropy1_3D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
         return entropy_HD(σ_x, σ_y, σ_z)
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N
@@ -269,7 +286,7 @@ function entropy1_3D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
                                x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
         end
 
-        out += _logsumexp(kldiv, k) - log_k
+        out += _logsumexp_self(kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x, σ_y, σ_z) - out / N
@@ -392,16 +409,13 @@ function costfun_entropy_intra_2D_merged(θ,
         query_points = view(data_combined, :, 1:N_n)
         idxs, _ = knn(kdtree, query_points, k + 1, true)
         @inbounds for i in 1:N_n
-            idx_i = idxs[i]
-            for j in 1:k
-                state.neighbor_indices[j, i] = idx_i[j + 1]  # skip self
-            end
+            _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
         end
         state.last_drift_vecs .= state.current_drift_vecs
         state.rebuild_count += 1
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N_n
@@ -422,7 +436,7 @@ function costfun_entropy_intra_2D_merged(θ,
             state.kldiv[j] = -divKL_2D(xi, yi, sxi, syi, xj, yj, sxj, syj)
         end
 
-        out += _logsumexp(state.kldiv, k) - log_k
+        out += _logsumexp_self(state.kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n) - out / N_n
@@ -473,16 +487,13 @@ function costfun_entropy_intra_3D_merged(θ,
         query_points = view(data_combined, :, 1:N_n)
         idxs, _ = knn(kdtree, query_points, k + 1, true)
         @inbounds for i in 1:N_n
-            idx_i = idxs[i]
-            for j in 1:k
-                state.neighbor_indices[j, i] = idx_i[j + 1]
-            end
+            _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
         end
         state.last_drift_vecs .= state.current_drift_vecs
         state.rebuild_count += 1
     end
 
-    log_k = log(T(k))
+    log_k = log(T(k + 1))  # k neighbors and the localization itself
     out = T(0)
 
     @inbounds for i in 1:N_n
@@ -505,7 +516,7 @@ function costfun_entropy_intra_3D_merged(θ,
                                        xj, yj, zj, sxj, syj, szj)
         end
 
-        out += _logsumexp(state.kldiv, k) - log_k
+        out += _logsumexp_self(state.kldiv, k) - log_k
     end
 
     return entropy_HD(σ_x_n, σ_y_n, σ_z_n) - out / N_n
@@ -614,19 +625,17 @@ function costfun_entropy_inter_2D_merged(θ,
                    (state.allow_rebuild &&
                     sqrt((θ[1] - state.last_shift[1])^2 + (θ[2] - state.last_shift[2])^2) > state.rebuild_threshold)
 
-    local idxs  # for stateless fallback
+    local nb_local  # neighbor indices for the stateless fallback
     if need_rebuild
         kdtree = KDTree(data_combined; leafsize=10)
         query_points = view(data_combined, :, 1:N_n)
         idxs, _ = knn(kdtree, query_points, k + 1, true)
 
+        nbr = state !== nothing ? state.neighbor_indices : (nb_local = Matrix{Int}(undef, k, N_n))
+        @inbounds for i in 1:N_n
+            _fill_others!(nbr, i, idxs[i], i, k)
+        end
         if state !== nothing
-            @inbounds for i in 1:N_n
-                idx_i = idxs[i]
-                for j in 1:k
-                    state.neighbor_indices[j, i] = idx_i[j+1]  # skip self
-                end
-            end
             state.last_shift[1] = θ[1]
             state.last_shift[2] = θ[2]
             state.rebuild_count += 1
@@ -635,6 +644,10 @@ function costfun_entropy_inter_2D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
+    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
+    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
+    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
+    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
@@ -644,7 +657,7 @@ function costfun_entropy_inter_2D_merged(θ,
         sxi, syi = σ_x_n[i], σ_y_n[i]
 
         for j in 1:k
-            jj = state !== nothing ? state.neighbor_indices[j, i] : idxs[i][j+1]
+            jj = state !== nothing ? state.neighbor_indices[j, i] : nb_local[j, i]
             if jj <= N_n
                 xj, yj = x_work[jj], y_work[jj]
                 sxj, syj = σ_x_n[jj], σ_y_n[jj]
@@ -716,19 +729,17 @@ function costfun_entropy_inter_3D_merged(θ,
                    (state.allow_rebuild &&
                     sqrt((θ[1] - state.last_shift[1])^2 + (θ[2] - state.last_shift[2])^2 + (θ[3] - state.last_shift[3])^2) > state.rebuild_threshold)
 
-    local idxs
+    local nb_local  # neighbor indices for the stateless fallback
     if need_rebuild
         kdtree = KDTree(data_combined; leafsize=10)
         query_points = view(data_combined, :, 1:N_n)
         idxs, _ = knn(kdtree, query_points, k + 1, true)
 
+        nbr = state !== nothing ? state.neighbor_indices : (nb_local = Matrix{Int}(undef, k, N_n))
+        @inbounds for i in 1:N_n
+            _fill_others!(nbr, i, idxs[i], i, k)
+        end
         if state !== nothing
-            @inbounds for i in 1:N_n
-                idx_i = idxs[i]
-                for j in 1:k
-                    state.neighbor_indices[j, i] = idx_i[j+1]
-                end
-            end
             state.last_shift[1] = θ[1]
             state.last_shift[2] = θ[2]
             state.last_shift[3] = θ[3]
@@ -738,6 +749,10 @@ function costfun_entropy_inter_3D_merged(θ,
     end
 
     # Compute entropy contribution from dataset_n points only
+    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
+    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
+    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
+    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
     log_k = log(T(k))
     kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
     out = T(0)
@@ -747,7 +762,7 @@ function costfun_entropy_inter_3D_merged(θ,
         sxi, syi, szi = σ_x_n[i], σ_y_n[i], σ_z_n[i]
 
         for j in 1:k
-            jj = state !== nothing ? state.neighbor_indices[j, i] : idxs[i][j+1]
+            jj = state !== nothing ? state.neighbor_indices[j, i] : nb_local[j, i]
             if jj <= N_n
                 xj, yj, zj = x_work[jj], y_work[jj], z_work[jj]
                 sxj, syj, szj = σ_x_n[jj], σ_y_n[jj], σ_z_n[jj]

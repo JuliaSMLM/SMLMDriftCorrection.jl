@@ -24,7 +24,7 @@ The `quality` parameter selects the algorithm complexity:
 
 - **`:fft`** -- Fast cross-correlation of histogram images. No intra-dataset correction. Best for quick previews or very large datasets. It ignores `dataset_mode`.
 - **`:singlepass`** (default) -- One pass of entropy-based intra-dataset correction followed by cross-correlation-seeded, entropy-refined inter-dataset alignment. Good balance of speed and accuracy.
-- **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement < 1e-4, both dataset modes). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
+- **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
 
 ### Dataset Modes
 
@@ -37,12 +37,14 @@ No tier, `:fft` included, applies a cross-correlation shift with a component ove
 
 ### Chunking (Continuous Mode)
 
-For long continuous acquisitions, a single polynomial may not capture complex drift. Use `chunk_frames` or `n_chunks` to split each dataset into temporal segments, each modeled independently. Registered mode ignores both with a warning:
+A drift that a polynomial of the chosen `degree` cannot follow (for example a line plus one wave over the movie) is not fitted by the closest polynomial: the fit makes as many localizations compact as it can, so the result can be right for part of the movie and tens of nm off for the rest, and in such cases it can be worse than no correction. This concerns above all one long movie at the default settings, which do not chunk. A finished correction is checked for it, with a warning (see [Check of the Corrected Data](@ref)).
+
+For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning:
 
 ```julia
-# Split into ~4000-frame chunks: round(n_frames / 4000) equal chunks, the last
-# taking the remainder (5999 frames stay one chunk)
-config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
+# Split into ~2500-frame chunks: round(n_frames / 2500) equal chunks, the last
+# taking the remainder (3749 frames stay one chunk)
+config = DriftConfig(dataset_mode=:continuous, chunk_frames=2500)
 
 # Or specify number of chunks
 config = DriftConfig(dataset_mode=:continuous, n_chunks=3)
@@ -52,7 +54,7 @@ Each chunk gets its own polynomial; consecutive chunks are aligned by cross-corr
 
 ### Auto-ROI
 
-When `auto_roi=true`, the algorithm selects a dense rectangular subregion of the field of view for drift estimation, then applies the fitted model to all localizations. This can significantly speed up processing for large datasets while trading some accuracy (~1.4 nm vs ~0.5 nm RMSD in testing). A dataset with localizations but none in the subregion keeps its starting model, which none of its own localizations fit; a warning names such datasets, and `auto_roi=false` avoids it.
+When `auto_roi=true`, the algorithm selects a dense rectangular subregion of the field of view for drift estimation, then applies the fitted model to all localizations. This can significantly speed up processing for large datasets while trading some accuracy (~1.4 nm vs ~0.5 nm RMSD in testing). The subregion is used only when it holds localizations of every dataset (every chunk, in chunked continuous mode) wherever in time the dataset has any: over the frames the dataset is observed in, from its first to its last, each twentieth that has localizations must have some in the subregion. The subregion is sized with the degree of the model actually fitted (a warm start's). Otherwise the fitted polynomial would be extrapolated to the other localizations' frames, and the run fits all localizations instead (`info.roi_indices` is then `nothing`).
 
 The ROI size is determined by `σ_loc`, `σ_target`, and `roi_safety_factor`, for each dataset (or chunk): the region holds that many localizations times the number of datasets, and all localizations are used when there are fewer than twice as many:
 
@@ -88,13 +90,27 @@ DriftInfo
 
 # Diagnostics
 info.converged     # true if convergence criterion met
-info.entropy       # final entropy value (sum over localizations; divide by length(smld.emitters) for a size-independent number)
+info.entropy       # final entropy bound per localization, in nats; lower is sharper for the same localizations and maxn, not comparable between data sets
 info.elapsed_s     # wall time in seconds
 info.iterations    # iterations completed (0 for :fft, 1 for :singlepass)
 info.residual_correlation  # position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
-info.history       # entropy after the singlepass start and each iteration (:iterative only; empty otherwise)
-info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false)
+info.slice_error         # largest shift (μm) of a time slice of the corrected data from the rest
+info.slice_error_chance  # the shift (μm) that arises by chance; a warning is logged above 15 nm and twice this
+info.slices              # every slice: (dataset, frames, n_locs, x, y)
+info.history       # entropy after the singlepass start and each kept iteration, per localization in nats (:iterative only; empty otherwise)
+info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false, if its region is refused, and for every continuation)
 ```
+
+### Check of the Corrected Data
+
+Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset, or each chunk, is cut into slices of at least 200 localizations, consecutive in time (up to 8, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison, groups of the same size are spread evenly over all the data; their shifts show what arises by chance.
+
+A warning names the worst slice when its shift is over 15 nm and over twice the chance level. There are two usual reasons:
+
+- the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
+- the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.
+
+Partners are looked for within 1 μm along x and y. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. Slices without partners among the others are named too: hardly any molecule is seen again there, or the slice lies farther off. `slice_error` is `NaN` where the data give no two slices, or fewer than half of them find partners. With `quality=:fft`, which corrects no drift within a dataset, the warning says that instead. In 3D the check covers x and y, not z.
 
 ### Drift Trajectory
 
@@ -104,7 +120,8 @@ Extract the fitted drift model for plotting:
 traj = drift_trajectory(info.model)
 # traj.frames, traj.x, traj.y (and traj.z for 3D)
 
-# For continuous mode, chain datasets end-to-end
+# Joins the datasets' polynomials end to end and leaves out the inter shifts (in continuous
+# mode, the shift at each chunk boundary); the default above is the fitted drift, inter + intra
 traj = drift_trajectory(info.model; cumulative=true)
 ```
 

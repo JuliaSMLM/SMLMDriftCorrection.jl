@@ -265,17 +265,58 @@ end
     end
 end
 
-# auto_roi can keep no localization of a dataset that has some; that dataset then keeps a model
-# none of its localizations fit, so it must not pass in silence.
-@testset "auto_roi warns about a dataset it leaves out" begin
+# auto_roi applies each dataset's polynomial to all its localizations, so its region must hold
+# localizations of every dataset wherever in time it has any; otherwise the fit uses all of them.
+# Before 0.2.11 a dataset with none in the region kept its starting model (with a warning), and
+# one the region saw only in part of its frames was corrected by an extrapolated polynomial.
+@testset "auto_roi fits all localizations when its region leaves a dataset's frames out" begin
     near = jitter_fixture(points, [(0.0, 0.0)])
     far = jitter_fixture(points, [(2.5, 2.5)])
     em = vcat(near.emitters, [Emitter2DFit{Float64}(e.x, e.y, e.photons, e.bg, e.σ_x, e.σ_y, e.σ_photons, e.σ_bg;
         σ_xy = 0.0, frame = e.frame, dataset = 2) for e in far.emitters])
     s = BasicSMLD(em, IdealCamera(1:40, 1:40, 0.1), near.n_frames, 2, Dict{String,Any}())
-    @test_logs (:warn, r"auto_roi kept no localizations of dataset") match_mode = :any driftcorrect(s;
-        auto_roi = true, degree = 0, maxn = 3)
-    @test DC._warn_datasets_outside_roi(s, s) == Int[]
+    (_, info) = driftcorrect(s; auto_roi = true, degree = 0, maxn = 3)
+    @test info.roi_indices === nothing
+
+    sub(f) = BasicSMLD(filter(f, s.emitters), s.camera, s.n_frames, 2, Dict{String,Any}())
+    @test DC._roi_frame_gaps(s, s, 2) == Int[]
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 1), 2) == [2]
+    # dataset 1 seen only in the first half of its frames, dataset 2 throughout
+    @test DC._roi_frame_gaps(s, sub(e -> e.dataset == 2 || 2e.frame <= s.n_frames), 2) == [1]
+
+    # The parts are fractions of the frames a dataset is observed in, not of all its frames. Codex
+    # review round 6: in 2000 frames, localizations at frames 901, 950 and 1000 (all in one
+    # twentieth of the frames), the region holding only those at frame 950 (a degree-1 fit left
+    # 79 nm between the frames outside the region). Round 7: observed in frames 901-940, the
+    # region holding frames 920 and 921 (78 nm). Both passed when the parts were twentieths of
+    # the 2000 frames.
+    em1(f) = Emitter2DFit{Float64}(1.0, 1.0, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1)
+    seen(fs) = BasicSMLD([em1(f) for f in fs for _ in 1:4], s.camera, 2000, 1, Dict{String,Any}())
+    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((950,)), 1) == [1]
+    @test DC._roi_frame_gaps(seen((901, 950, 1000)), seen((901, 950, 1000)), 1) == Int[]
+    @test DC._roi_frame_gaps(seen(901:940), seen((920, 921)), 1) == [1]
+    # observed in frames 1-1000, the region missing frames 400-600 (parts 9-12 of 20): refused;
+    # the region's first and last observed frames are the full data's, so only the parts see it
+    @test DC._roi_frame_gaps(seen(1:1000), seen([1:399; 601:1000]), 1) == [1]
+    # a region starting 30 frames in still covers every part
+    @test DC._roi_frame_gaps(seen(1:1000), seen(31:1000), 1) == Int[]
+end
+
+# auto_roi sizes its region for the degree of the polynomials the fit uses, a warm start's.
+@testset "auto_roi sizes its region with a warm start's degree" begin
+    # Ten sites along x, one per 1 μm density bin, each localized at 21 frames spread over 100.
+    # These settings ask for 21 localizations (one site) at degree 1 and 42 (two sites) at
+    # degree 3. A degree-3 warm start with degree = 1 was sized for degree 1.
+    rng = MersenneTwister(31)
+    ems = [Emitter2DFit{Float64}(i == 0 ? 0.5 : 1.0 + i, 1.0 + 0.002randn(rng), 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0;
+                                 σ_xy = 0.0, frame = f, dataset = 1) for i in 0:9 for f in [1:5:96; 100]]
+    s = BasicSMLD(ems, IdealCamera(1:40, 1:40, 0.1), 100, 1, Dict{String,Any}())
+    kw = (; auto_roi = true, σ_loc = 0.010, σ_target = 0.001, roi_safety_factor = 2.36, maxn = 3)
+    (_, i1) = driftcorrect(s; degree = 1, kw...)
+    (_, i3) = driftcorrect(s; degree = 3, kw...)
+    (_, iw) = driftcorrect(s; degree = 1, warm_start = DC.LegendrePolynomial(s; degree = 3), kw...)
+    @test length(i1.roi_indices) == 21 && length(i3.roi_indices) == 42
+    @test iw.roi_indices == i3.roi_indices
 end
 
 @testset "A refused camera field throws without an error record" begin
