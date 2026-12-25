@@ -83,6 +83,8 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.slices` | Every slice and its shift: `(dataset, frames, n_locs, x, y)` |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation) |
 
+Localizations with a position or uncertainty that is not finite, or an uncertainty of 0 (failed localization fits), are left out of the fit, counted in a warning, and moved by the correction found like the others.
+
 ## Algorithm Pipeline
 
 1. **Intra-dataset**: For each dataset, fit Legendre polynomial drift over time via entropy minimization with adaptive KDTree neighbor rebuilding (threaded across datasets)
@@ -120,7 +122,7 @@ config = AlignConfig(method=:entropy, maxn=100, histbinsize=0.05)
 | `histbinsize` | `0.05` | Histogram bin size (μm) for cross-correlation |
 | `verbose` | `0` | Verbosity (0=quiet, 1=info) |
 
-Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Shift alignment is threaded across datasets. The entropy method uses regularization toward the CC result to prevent optimizer divergence. See the [`align_smld` API reference](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/api/#SMLMDriftCorrection.align_smld) for affine requirements.
+Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Shift alignment is threaded across datasets. The entropy method uses regularization toward the CC result to prevent optimizer divergence. A warning says when the shift puts fewer than 5 sites on the reference, or when another shift is about as good. See the [`align_smld` API reference](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/api/#SMLMDriftCorrection.align_smld) for affine requirements.
 
 | Alignment output | Description |
 |------------------|-------------|
