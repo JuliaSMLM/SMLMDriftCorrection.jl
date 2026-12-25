@@ -18,6 +18,12 @@ const _GOLDEN = (sqrt(5) - 1) / 2
 "Height of a slice's peak above its background, in units of the noise, below which it does not count (`_clear_peak`)."
 const _SLICE_PEAK = 6.0
 
+"Distance (μm) from which a peak is separate from one at zero, both smoothed by 20 nm (`_clear_peak`)."
+const _SLICE_APART = 0.050
+
+"How far, in units of the noise, a peak over `_SLICE_APART` from zero must rise above the value at zero shift (`_clear_peak`)."
+const _SLICE_LEAD = 5.0
+
 "Pairs of localizations that are enough for one slice's shift (`_partner_shift`)."
 const _SLICE_PAIRS = 1_000_000
 
@@ -37,7 +43,7 @@ does not show it.
 - `chance`: the shift (μm) that arises without any drift: the largest distance from their
   median of the shifts of as many groups, each as large as the smallest slice and spread
   evenly over all the data
-- `slices`: the slices (`TimeSlice`); one that finds no partners in range has shift `NaN`
+- `slices`: the slices (`TimeSlice`); one that finds too few partners in range to tell has shift `NaN`
 
 `largest` and `chance` are `NaN` where the data hold too few localizations for two slices, or
 where fewer than half of the slices find partners: hardly any molecule is then seen again.
@@ -123,8 +129,8 @@ position differences up to `_SLICE_RANGE` along x and y, smoothed by 20 nm. A si
 localizations, as among the `partners`, so neither one bright site nor scattered false
 localizations decide the peak. The group's localizations are taken in up to five passes of
 about 100, each spread evenly over it, until `_SLICE_PAIRS` pairs are counted: dense data
-need no more. `NaN`s where no peak stands out (`_clear_peak`): no molecule of the group is
-seen again in the others, or only farther off.
+need no more. `NaN`s where no peak stands out (`_clear_peak`): too few molecules of the group are
+seen again in the others to tell, or only farther off.
 """
 function _partner_shift(group::Vector{Int}, emitters, density::Vector{Float64}, partners::_Partners)
     in_group = falses(length(emitters))
@@ -165,6 +171,10 @@ Position (μm, from bin `c`, `c`) of the highest point of the histogram `H`, or 
 does not stand out: less than `_SLICE_PEAK` times the noise above `H` blurred by 100 nm. The
 blurred `H` is the smooth background of a dense sample, whose own outline the differences
 follow; the noise is the spread of what is left farther than 100 nm from the peak.
+
+`NaN`s too where the peak lies over `_SLICE_APART` off and less than `_SLICE_LEAD` times the noise
+above `H` at zero shift: no shift then explains the data about as well. Where molecules seldom
+return, a few pairs of neighbors make such a peak after a right correction.
 """
 function _clear_peak(H::Matrix{Float64}, c::Int)
     peak, at = findmax(@view H[2:(end - 1), 2:(end - 1)])
@@ -174,8 +184,10 @@ function _clear_peak(H::Matrix{Float64}, c::Int)
     far = [rest[i, j] for j in axes(H, 2) for i in axes(H, 1) if hypot(i - a, j - b) > 10]
     noise = max(1.4826 * median(abs.(far)), std(far) / 3)       # few large bins raise only the second
     rest[a, b] >= _SLICE_PEAK * noise || return (NaN, NaN)
-    return (_SLICE_BIN * (a - c + peak_offset_3pt(H[a - 1, b], H[a, b], H[a + 1, b])),
-            _SLICE_BIN * (b - c + peak_offset_3pt(H[a, b - 1], H[a, b], H[a, b + 1])))
+    shift = (_SLICE_BIN * (a - c + peak_offset_3pt(H[a - 1, b], H[a, b], H[a + 1, b])),
+             _SLICE_BIN * (b - c + peak_offset_3pt(H[a, b - 1], H[a, b], H[a, b + 1])))
+    hypot(shift...) <= _SLICE_APART || H[a, b] - H[c, c] >= _SLICE_LEAD * noise || return (NaN, NaN)
+    return shift
 end
 
 "`H` averaged with Gaussian weights of standard deviation `sd` bins; the weights within `H` sum to 1."
@@ -225,8 +237,8 @@ end
 
 Warn about what the check (`_slice_check`) cannot judge: pieces fitted by themselves (datasets,
 or chunks; `counts` localizations each) with fewer than `_SLICE_MIN_LOCS`, on which a fit can
-end micrometers off with `converged = true`, and slices that find no partners among the other
-localizations. Pieces without localizations are not counted.
+end micrometers off with `converged = true`, and slices that find too few partners among the
+other localizations. Pieces without localizations are not counted.
 """
 function _warn_unchecked(counts::Vector{Int}, check)
     counts = filter(>(0), counts)
@@ -242,9 +254,9 @@ function _warn_unchecked(counts::Vector{Int}, check)
     if alone > 0
         first_alone = check.slices[findfirst(s -> isnan(s.x), check.slices)]
         @warn("SMLMDriftCorrection: $alone of $(length(check.slices)) time slices cannot be checked (the first: dataset " *
-              "$(first_alone.dataset), frames $(first_alone.frames)): their localizations have no partners among the others within " *
-              "$(round(Int, _SLICE_RANGE)) μm. Either hardly any molecule is seen again, and the drift cannot be measured from these " *
-              "data, or these slices lie farther off")
+              "$(first_alone.dataset), frames $(first_alone.frames)): too few of their molecules are seen again within " *
+              "$(round(Int, _SLICE_RANGE)) μm to tell whether they lie beside the rest. The correction can be right or wrong; the data " *
+              "do not say. Or these slices lie farther off")
     end
     return nothing
 end

@@ -146,3 +146,28 @@ end
     @test info.slice_error ≈ 0.1 atol = 0.005
     @test isnan(info.slice_error_chance)
 end
+
+@testset "Molecules that seldom return: too little data is not called a shift" begin
+    # About 650 localizations, a molecule returns 0.4 times on average. Pairs of neighbors in a hexamer then make
+    # peaks some 100 nm from zero that looked like a shift in 8 of 20 movies without drift
+    function said(seed, jump)
+        Random.seed!(seed)
+        (s, _) = simulate(StaticSMLMConfig(; density = 7.0, σ_psf = 0.13, minphotons = 50, ndatasets = 1, nframes = 2000, framerate = 50.0);
+            pattern = Nmer2D(n = 6, d = 0.2), molecule = GenericFluor(photons = 5000.0, k_on = 0.01, k_off = 50.0),
+            camera = IdealCamera(1:64, 1:64, 0.1))
+        foreach(e -> e.frame > 1000 && (e.x += jump), s.emitters)
+        logger = Test.TestLogger()
+        with_logger(logger) do
+            check = check_of(s)
+            DC._warn_slices(check, :singlepass)
+            DC._warn_unchecked([length(s.emitters)], check)
+        end
+        messages = [string(l.message) for l in logger.logs]
+        return (shifted = any(contains("time slices lie"), messages), cannot_tell = any(contains("cannot be checked"), messages))
+    end
+    still = [said(seed, 0.0) for seed in 1:20]
+    @test count(r -> r.shifted, still) <= 3
+    jumped = [said(seed, 0.1) for seed in 1:20]
+    @test count(r -> r.shifted, jumped) >= 14
+    @test count(r -> !r.shifted && !r.cannot_tell, jumped) <= 3
+end

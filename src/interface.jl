@@ -64,7 +64,8 @@ A warning is logged when a time slice lies more than 15 nm, and more than twice 
 chance, from the rest of the corrected data: the drift is not one the fitted polynomials follow,
 or the stage jumped. A long movie then needs chunks (`dataset_mode=:continuous` with
 `chunk_frames` or `n_chunks`). Another warning is logged for what this check cannot judge: a
-dataset or chunk with fewer than 200 localizations, and a slice without partners in the rest.
+dataset or chunk with fewer than 200 localizations, and a slice too few of whose molecules are seen
+again in the rest.
 
 # Errors
 Data without a single usable uncertainty throw an `ArgumentError`, except with `quality=:fft`,
