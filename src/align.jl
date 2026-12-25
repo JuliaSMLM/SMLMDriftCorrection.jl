@@ -11,7 +11,11 @@ All SMLDs must have the same concrete SMLD type and share the same camera field
 Cross-correlation histograms are capped at 4 localizations per bin to limit how much
 any heavily populated bin counts, so a single bright spot no longer captures the
 peak (an aggregate spread over many bins still can); affine tiles use uncapped
-Gaussian-rendered images.
+Gaussian-rendered images. For `transform=:shift`, the correlation with each occupied bin
+counted once is tried too, and its shift is taken where it clearly puts more sites within 30 nm of
+the reference. A warning says when fewer than 5 sites lie there, or when the two shifts differ and
+neither is clearly better. Between SMLDs with many molecules of their own chance can bring enough
+sites together: no warning is not a proof.
 
 # Arguments
 - `smlds`: Vector of SMLD structures (>= 2 required)
@@ -29,6 +33,10 @@ decides among candidates without a significant site-level deficit. This guards
 against refinement wandering to a wrong minimum. It does not apply a cross-correlation
 shift with a component over 5 μm: an SMLD farther than that from the reference is left
 unaligned, with a warning. `method=:fft` applies a shift of any size.
+
+Localizations with a position or uncertainty that is not finite, or an uncertainty not above zero,
+are left out of the fit; a warning counts them, and they are moved like the others. Without a single
+usable uncertainty, `method=:entropy` returns the shift of the cross-correlation, with a warning.
 
 `transform=:affine` is 2D only (3D data throws) and ignores `method`: it always runs the
 shift-field cross-correlation method and needs about 200 localizations per tile
@@ -100,10 +108,13 @@ function align_smld(smlds::Vector{<:SMLD}, config::AlignConfig)
     config.method in (:entropy, :fft) || error("align_smld: unknown method $(config.method), expected :entropy or :fft")
     config.transform in (:shift, :affine) || error("align_smld: unknown transform $(config.transform), expected :shift or :affine")
 
+    # The fits see only localizations they can use; the alignment is applied to all of them
+    usable = [_usable(smlds[i]; uncertainties = false, name = "align_smld: smlds[$i]: ") for i in 1:N]
+
     if config.transform == :shift
-        return _align_shift(smlds, N, ndims_ref, config, t0)
+        return _align_shift(smlds, usable, N, ndims_ref, config, t0)
     else  # :affine — always uses shift-field FFT method
-        return _align_affine_fft(smlds, N, ndims_ref, config, t0)
+        return _align_affine_fft(smlds, usable, N, ndims_ref, config, t0)
     end
 end
 
@@ -111,14 +122,15 @@ end
 # Shift-only alignment (original behavior)
 # ============================================================================
 
-function _align_shift(smlds, N, ndims_ref, config, t0)
+function _align_shift(smlds, usable, N, ndims_ref, config, t0)
+    fitted = map(_only, smlds, usable)
     shifts = Vector{Vector{Float64}}(undef, N)
     shifts[1] = zeros(ndims_ref)
 
     if config.method == :fft
-        _align_fft!(shifts, smlds, ndims_ref, config)
+        _align_fft!(shifts, fitted, ndims_ref, config)
     else
-        _align_entropy!(shifts, smlds, ndims_ref, config)
+        _align_entropy!(shifts, fitted, ndims_ref, config)
     end
 
     # Apply shifts
@@ -146,8 +158,9 @@ end
 # FFT affine: shift-field method (sub-region CC + affine fit)
 # ============================================================================
 
-function _align_affine_fft(smlds, N, ndims_ref, config, t0)
+function _align_affine_fft(smlds, usable, N, ndims_ref, config, t0)
     ndims_ref == 2 || error("align_smld: transform=:affine with method=:fft only supports 2D")
+    fitted = map(_only, smlds, usable)
 
     shifts = Vector{Vector{Float64}}(undef, N)
     shifts[1] = zeros(ndims_ref)
@@ -165,7 +178,7 @@ function _align_affine_fft(smlds, N, ndims_ref, config, t0)
 
     for i in 2:N
         # Pass 1: global shift + affine from shift field
-        result = find_affine_shift_field(smlds[1], smlds[i];
+        result = find_affine_shift_field(fitted[1], fitted[i];
                     histbinsize=config.histbinsize, min_locs=200)
         a, b, c, d, e, f = result.a, result.b, result.c, result.d, result.e, result.f
 
@@ -183,7 +196,7 @@ function _align_affine_fft(smlds, N, ndims_ref, config, t0)
         end
 
         # Pass 2: refine on corrected data (residual should be small)
-        result2 = find_affine_shift_field(smlds[1], aligned[i];
+        result2 = find_affine_shift_field(fitted[1], _only(aligned[i], usable[i]);
                     histbinsize=config.histbinsize, min_locs=200)
         a2, b2, c2, d2, e2, f2 = result2.a, result2.b, result2.c, result2.d, result2.e, result2.f
 
@@ -216,8 +229,8 @@ function _align_affine_fft(smlds, N, ndims_ref, config, t0)
 
         # Total shift at the input centroid under the composed correction, which is
         # also the mean displacement of the localizations: G + A*(centroid - G) + t.
-        ux = mean(em.x for em in smlds[i].emitters) - total_global[1]
-        uy = mean(em.y for em in smlds[i].emitters) - total_global[2]
+        ux = mean(em.x for em in fitted[i].emitters) - total_global[1]
+        uy = mean(em.y for em in fitted[i].emitters) - total_global[2]
         shifts[i] = [total_global[1] + total_a*ux + total_b*uy + total_c,
                      total_global[2] + total_d*ux + total_e*uy + total_f]
 
@@ -254,12 +267,77 @@ function _similarity_from_correction(a, b, d, e, centroid, shift)
     return AffineTransform2D(θ, s, tx, ty)
 end
 
+"Lead in sites (`_overlap_leads` z) by which one alignment shift counts as better than another (`_align_seed`)."
+const _SEED_Z = 1.5
+
+"Localizations within `_OCC_SEP` above which a site counts as much seen, as a bead is (`_align_seed`)."
+const _MUCH_SEEN = 20
+
+"Sites of an SMLD on the reference below which `align_smld` warns (`_warn_doubt`)."
+const _FEW_SITES = 5
+
+"Sites (`_occupancy`) of `sd` within `_CC_VERIFY_RADIUS` of the reference in `tree` after `shift`."
+function _sites_on(sd::SMLD, shift::Vector{Float64}, tree, n_dims::Int)
+    inside = _overlap_inliers(sd, shift, tree, _CC_VERIFY_RADIUS, n_dims)
+    return _occupancy(_occupancy_weights(sd, inside), inside)
+end
+
+"""
+    _align_seed(ref, sd, tree, n_dims, histbinsize; limit = Inf) -> (; shift, sites, rival, cc)
+
+The shift of `sd` from `ref` that an alignment starts from, and the sites it puts on the reference
+(`tree`). It is the capped cross-correlation's (`cc`; zero where that has a component over
+`limit`), unless the correlation that counts every occupied bin once finds one more than
+`_CC_VERIFY_RADIUS` away that clearly puts more sites there. With about 10 shared sites or fewer, a
+bright spot that only one of the two has, filling several bins to the cap, can outweigh them in
+`cc`. The capped shift stays where it clearly leads in much-seen sites: a few shared beads are few
+sites, and among many molecules of their own chance brings as many together elsewhere.
+
+`rival` is `(shift, sites)` of the shift not taken where neither clearly leads, else `nothing`.
+"""
+function _align_seed(ref, sd, tree, n_dims::Int, histbinsize; limit::Real = Inf)
+    cc, once = (Float64.(findshift(ref, sd; histbinsize, maxcount)) for maxcount in (_CC_MAXCOUNT, 1))
+    shift = maximum(abs, cc) <= limit ? cc : zeros(n_dims)
+    if maximum(abs, once) > limit || norm(once .- shift) <= _CC_VERIFY_RADIUS
+        return (; shift, sites = _sites_on(sd, shift, tree, n_dims), rival = nothing, cc)
+    end
+    on, on_once = (_overlap_inliers(sd, s, tree, _CC_VERIFY_RADIUS, n_dims) for s in (shift, once))
+    w = _occupancy_weights(sd, on .| on_once)
+    much_seen = w .* (w .< 1 / _MUCH_SEEN)
+    leads(a, b, w) = _overlap_leads(a, b; z = _SEED_Z, w)
+    beads = leads(on, on_once, much_seen)
+    if leads(on_once, on, w) && !beads
+        return (; shift = once, sites = _occupancy(w, on_once), rival = nothing, cc)
+    end
+    clear = beads || leads(on, on_once, w)
+    return (; shift, sites = _occupancy(w, on), rival = clear ? nothing : (once, _occupancy(w, on_once)), cc)
+end
+
+"""
+Warn where the shift found for `smlds[i]` can be wrong: it puts fewer than `_FEW_SITES` sites on the
+reference, or the two correlations disagreed and neither clearly led (`rival`, `_align_seed`).
+"""
+function _warn_doubt(i::Int, shift::Vector{Float64}, sites::Float64, rival)
+    found = "SMLMDriftCorrection: align_smld: smlds[$i]: the shift found, $(round.(shift, digits=3)) μm, puts about " *
+            "$(round(sites, digits=1)) of its sites within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of smlds[1]. "
+    if sites < _FEW_SITES
+        @warn(found * "So few can agree by chance: the shift can be wrong by micrometers")
+    elseif rival !== nothing
+        @warn(found * "Another, $(round.(rival[1], digits=3)) μm, puts about $(round(rival[2], digits=1)) there: too " *
+              "close to tell which is right")
+    end
+    return
+end
+
 # --- FFT method: cross-correlation only ---
 
 function _align_fft!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
+    tree_ref = _coord_tree(smlds[1], ndims_ref)
     Threads.@threads for i in 2:N
-        shifts[i] = findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT)
+        seed = _align_seed(smlds[1], smlds[i], tree_ref, ndims_ref, config.histbinsize)
+        shifts[i] = seed.shift
+        _warn_doubt(i, seed.shift, seed.sites, seed.rival)
     end
 end
 
@@ -276,17 +354,19 @@ function _align_choose(sd, refined, θ_cc, tree, n_dims, cost)
 end
 
 """
-Warn that the cross-correlation shift `cc` of `smlds[i]` was not applied because a component is
-over 5 μm: the alignment then started from zero, so the shift returned (`kept`) is not that
-offset. The overlap with the reference at each shift is in the message, to judge which is right.
+Warn about the shift `kept` for `smlds[i]`: that the capped cross-correlation's (`seed.cc`) was not
+applied because a component is over 5 μm, where that one puts more sites on the reference; else
+what `_warn_doubt` finds.
 """
-function _warn_dropped_align_cc(i::Int, sd::SMLD, cc::Vector{Float64}, kept::Vector{Float64}, tree, n_dims::Int)
-    overlap(shift) = round(100 * _overlap_score(sd, shift, tree, _CC_VERIFY_RADIUS, n_dims), digits=1)
+function _warn_kept(i::Int, sd::SMLD, seed, kept::Vector{Float64}, tree, n_dims::Int)
+    sites = _sites_on(sd, kept, tree, n_dims)
+    dropped = _cc_too_far(seed.cc) ? _sites_on(sd, seed.cc, tree, n_dims) : 0.0
+    _occ_gt(dropped, sites) || return _warn_doubt(i, kept, sites, seed.rival)
     @warn("SMLMDriftCorrection: align_smld: smlds[$i]: the cross-correlation shift of " *
-          "$(round.(cc, digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
-          "It puts $(overlap(cc))% of the localizations within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of " *
-          "smlds[1]; the returned shift of $(round.(kept, digits=2)) μm, found from a start at zero, puts " *
-          "$(overlap(kept))% there. method=:fft applies a shift of any size")
+          "$(round.(seed.cc, digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
+          "It puts about $(round(dropped, digits=1)) of its sites within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of " *
+          "smlds[1]; the returned shift of $(round.(kept, digits=2)) μm puts about $(round(sites, digits=1)) there. " *
+          "method=:fft applies a shift of any size")
     return
 end
 
@@ -321,10 +401,16 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         end
 
         # CC initial guess
-        θ_cc = zeros(Float64, ndims_ref)
-        cc_result = Float64.(findshift(smlds[1], smlds[i]; histbinsize=config.histbinsize, maxcount=_CC_MAXCOUNT))
-        if !_cc_too_far(cc_result)
-            θ_cc = cc_result
+        seed = _align_seed(smlds[1], smlds[i], tree_ref, ndims_ref, config.histbinsize; limit=_CC_MAX_SHIFT)
+        θ_cc = seed.shift
+
+        # Of an SMLD, all localizations left have uncertainties or none has (`_usable`)
+        if !all(s -> _known(first(s.emitters), ndims_ref == 3), (smlds[1], smlds[i]))
+            @warn("SMLMDriftCorrection: align_smld: smlds[1] or smlds[$i] has no uncertainty that is finite and above 0, which " *
+                  "the entropy needs: the shift of the cross-correlation is returned as it is")
+            shifts[i] = θ_cc
+            _warn_kept(i, smlds[i], seed, θ_cc, tree_ref, ndims_ref)
+            continue
         end
 
         # Build entropy cost function (same pattern as findinter!)
@@ -390,7 +476,6 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         end
         shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
                                   tree_ref, ndims_ref, cost)
-        _cc_too_far(cc_result) &&
-            _warn_dropped_align_cc(i, smlds[i], cc_result, shifts[i], tree_ref, ndims_ref)
+        _warn_kept(i, smlds[i], seed, shifts[i], tree_ref, ndims_ref)
     end
 end
