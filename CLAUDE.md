@@ -85,7 +85,7 @@ AlignInfo <: AbstractSMLMInfo (output struct with shifts, transforms, timing)
 - `costfuns.jl`: `NeighborState`, adaptive entropy cost functions
 - `cost_entropy.jl`: Entropy calculations (KL divergence, `entropy_HD`, `ub_entropy`)
 - `utilities.jl`: `filter_emitters()`, `chunk_smld()`, `drift_trajectory()`
-- `slice_check.jl`: Check of a finished correction, run by both `driftcorrect` methods (`_slice_check`: every time slice against all other localizations by a histogram of position differences, and groups spread evenly over the frames for the chance level; `_warn_slices`)
+- `slice_check.jl`: Check of a finished correction, run by both `driftcorrect` methods (`_slice_check`: every time slice against all other localizations by a histogram of position differences, and groups spread evenly over the data for the chance level; `_warn_slices`; `_warn_sparse` for datasets or chunks with too few localizations to check)
 - `crosscorr.jl`: Cross-correlation helpers (`findshift` with optional `maxcount` bin cap, `histimage2D`, `crosscorr2D`; `_shared_cc_roi` builds the histogram ROI: camera field in x/y, both SMLDs' z range padded by three bins in 3D; 3D correlations run in single precision)
 - `roi_selection.jl`: Auto-ROI subsampling (`calculate_n_locs_required`, `find_dense_roi`)
 - `affine.jl`: Affine (similarity) transform functions: `apply_affine_2d/3d`, `correct_affine_2d/3d`, `apply_affine_transform!`
@@ -147,13 +147,13 @@ With three or more datasets, the reference (DS1) is included so a misaligned ref
 - `:registered` (default): Datasets are independent acquisitions with spatial overlap. Uses CC-primary inter alignment via `_cc_primary_inter!()` (CC seed → entropy refine → overlap arbiter).
 - `:continuous`: One long acquisition split into chunks. Inter-chunk alignment **measures** each boundary shift by cross-correlating consecutive chunks (`_ccseed_inter_continuous!`), with polynomial endpoint-chaining kept only as a per-boundary fallback at a boundary with an empty chunk (no CC is attempted), where a completed CC overlaps clearly worse by more than 0.05 of the localizations, or where its shift exceeds the 5 μm component limit. A CC that throws stops the run. Consecutive chunks share structure (same FOV, adjacent in time), so CC is reliable. Unlike endpoint extrapolation it neither accumulates directional residual nor propagates a single bad-boundary blow-up down the chain (see Continuous Mode Internals).
 
-**Chunking guidance for continuous mode**: With its own term in the cost, the intra fit makes as many localizations compact as it can; where the polynomial cannot follow the drift, it is right for part of a movie and far off for the rest (0.2.10 spread the error over the movie), so one long movie needs chunks, of at least about 500 localizations; `_slice_check` warns. Consider chunking when acquisitions exceed ~4000 frames, using `chunk_frames=4000` as a reasonable maximum. Shorter acquisitions can use a single polynomial with moderate degree. Each chunk's inter shift is measured against the previous (corrected) chunk by cross-correlation; a soft intra boundary prior keeps the per-chunk polynomials continuous across boundaries.
+**Chunking guidance for continuous mode**: With its own term in the cost, the intra fit makes as many localizations compact as it can; where the polynomial cannot follow the drift, it is right for part of a movie and far off for the rest (0.2.10 spread the error over the movie), so one long movie needs chunks, of at least about 500 localizations; `_slice_check` warns. Consider chunking when acquisitions exceed ~2500 frames, using `chunk_frames=2500` where the chunks then hold about 500 localizations or more. Shorter acquisitions can use a single polynomial with moderate degree. Each chunk's inter shift is measured against the previous (corrected) chunk by cross-correlation; a soft intra boundary prior keeps the per-chunk polynomials continuous across boundaries.
 ```julia
-# Short acquisition (<4000 frames) - single polynomial
+# Short acquisition (<2500 frames) - single polynomial
 (smld_corrected, info) = driftcorrect(smld; dataset_mode=:continuous, degree=3)
 
-# Long acquisition - chunk into ~4000 frame segments
-(smld_corrected, info) = driftcorrect(smld; dataset_mode=:continuous, chunk_frames=4000)
+# Long acquisition - chunk into ~2500 frame segments
+(smld_corrected, info) = driftcorrect(smld; dataset_mode=:continuous, chunk_frames=2500)
 
 # Multi-file data - datasets already separate, no explicit chunking needed
 (smld_corrected, info) = driftcorrect(smld; dataset_mode=:continuous)

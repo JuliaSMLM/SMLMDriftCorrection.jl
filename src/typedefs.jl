@@ -156,8 +156,8 @@ Supports warm start via `info.model`.
   - `intra_per_dataset`: vector of `(dataset, n_locs, corr_x, corr_y, corr_z)` — flag bad datasets
   - `inter`: `(corr_x, corr_y, corr_z)` — cross-dataset alignment quality
   Low values (~0.01) indicate drift is well-corrected; high values indicate residual drift.
-- `slice_error::Float64`: Largest shift (μm, in x and y) of a time slice of the corrected data from all other localizations. A slice holds at least 200 localizations of one dataset, consecutive in time; partners are looked for within 1 μm along x and y. A shift over 15 nm and over twice `slice_error_chance` logs a warning. `NaN` where the data hold too few localizations to judge
-- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames
+- `slice_error::Float64`: Largest shift (μm, in x and y) of a time slice of the corrected data from all other localizations. A slice holds at least 200 localizations of one dataset or chunk, consecutive in time; partners are looked for within 1 μm along x and y. A shift over 15 nm and over twice `slice_error_chance` logs a warning. `NaN` where the data hold too few localizations to judge. A dataset or chunk with fewer than 200 localizations is not checked, and a warning says so
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the size of the smallest slice spread evenly over all the data
 - `slices::Vector{TimeSlice}`: The slices, each `(dataset, frames, n_locs, x, y)` with its shift `x`, `y` in μm
 
 # Usage
@@ -194,17 +194,20 @@ info.residual_correlation.inter.corr_y                   # inter-dataset alignme
     slices::Vector{TimeSlice} = TimeSlice[]
 end
 
-# Preserve the original positional constructors with defaults for the new metadata.
+# The positional constructors of earlier versions, with and without the chunking fields; the
+# fields added since take their defaults.
 function DriftInfo(model, elapsed_s, backend, iterations, converged, entropy, history,
-                   roi_indices, residual_correlation)
+                   roi_indices, residual_correlation, dataset_mode = :registered,
+                   chunk_frames = 0, n_chunks = 0)
     return DriftInfo(; model, elapsed_s, backend, iterations, converged, entropy, history,
-                       roi_indices, residual_correlation)
+                       roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 function DriftInfo{M}(model, elapsed_s, backend, iterations, converged, entropy, history,
-                      roi_indices, residual_correlation) where {M<:AbstractIntraInter}
+                      roi_indices, residual_correlation, dataset_mode = :registered,
+                      chunk_frames = 0, n_chunks = 0) where {M<:AbstractIntraInter}
     return DriftInfo{M}(; model, elapsed_s, backend, iterations, converged, entropy, history,
-                          roi_indices, residual_correlation)
+                          roi_indices, residual_correlation, dataset_mode, chunk_frames, n_chunks)
 end
 
 """

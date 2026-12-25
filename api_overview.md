@@ -69,7 +69,7 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, each per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
-- `slice_error::Float64`: Largest shift (μm, x and y) of a time slice of the corrected data (at least 200 localizations) from all other localizations. Over 15 nm and over twice `slice_error_chance` logs a warning: the polynomials do not follow the drift (use chunks), or the stage jumped. `NaN` with too few localizations
+- `slice_error::Float64`: Largest shift (μm, x and y) of a time slice of the corrected data (at least 200 localizations) from all other localizations. Over 15 nm and over twice `slice_error_chance` logs a warning: the polynomials do not follow the drift (use chunks), or the stage jumped. `NaN` with too few localizations; a dataset or chunk with fewer than 200 logs a warning of its own
 - `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames
 - `slices::Vector{TimeSlice}`: Every slice, `(dataset, frames, n_locs, x, y)` with its shift in μm
 
@@ -489,7 +489,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 
 ### Continuous Mode with Chunking
 ```julia
-config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
+config = DriftConfig(dataset_mode=:continuous, chunk_frames=2500)
 (smld_corrected, info) = driftcorrect(smld, config)
 traj = drift_trajectory(info.model)  # includes the shift measured at each chunk boundary
 ```

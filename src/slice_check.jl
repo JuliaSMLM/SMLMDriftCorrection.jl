@@ -12,84 +12,69 @@ const _SLICE_RANGE = 1.0
 "Bin (μm) of the check's histogram of pair differences."
 const _SLICE_BIN = 0.010
 
+"Its multiples modulo 1 spread any run of consecutive integers evenly over [0, 1)."
+const _GOLDEN = (sqrt(5) - 1) / 2
+
 "Pairs of localizations that are enough for one slice's shift (`_partner_shift`)."
 const _SLICE_PAIRS = 1_000_000
 
 """
-    _slice_check(smld; parts=1) -> (; largest, chance, slices)
+    _slice_check(smld, parts) -> (; largest, chance, slices)
 
 Compare every time slice of a corrected `smld` with all other localizations, in x and y.
-A slice holds at least `_SLICE_MIN_LOCS` localizations of one dataset, consecutive in time;
-a dataset, or a chunk of one (`parts` per dataset), gives up to 8 slices, fewer (at least 2)
-where that makes over 400 in all. A slice's shift is where the differences between its
-localizations and all others pile up (`_partner_shift`): zero after a right correction. It is
-the shift of the slice's larger part: one off by a small part of its frames does not show it.
+`parts[i]` numbers the piece whose drift was fitted by itself (a dataset, or a chunk of one)
+that holds localization `i`. A piece gives up to 8 slices, fewer (at least 2) where that makes
+over 400 in all, each of at least `_SLICE_MIN_LOCS` localizations consecutive in time; a piece
+with fewer localizations gives none (`_warn_sparse`). A slice's shift is where the differences
+between its localizations and all others pile up (`_partner_shift`): zero after a right
+correction. It is the shift of the slice's larger part: one off by a small part of its frames
+does not show it.
 
 - `largest`: the largest slice shift (μm)
-- `chance`: the shift (μm) that arises without any drift: the same dataset is dealt into as
-  many groups, each spread evenly over all of its frames, and this is the largest distance
-  of a group's shift from the median of its dataset's groups
+- `chance`: the shift (μm) that arises without any drift: the largest distance from their
+  median of the shifts of as many groups, each as large as the smallest slice and spread
+  evenly over all the data
 - `slices`: the slices (`TimeSlice`); one without any partner in range has shift `NaN`
 
-`largest` and `chance` are `NaN` where the data hold too few localizations to judge.
+`largest` and `chance` are `NaN` where the data hold too few localizations for two slices.
 """
-function _slice_check(smld::SMLD; parts::Int = 1)
-    none = (largest = NaN, chance = NaN, slices = TimeSlice[])
+function _slice_check(smld::SMLD, parts::Vector{Int})
     emitters = smld.emitters
-    N = length(emitters)
-    N >= 2 * _SLICE_MIN_LOCS || return none
-
-    of_dataset = [Int[] for _ in 1:smld.n_datasets]
-    for (i, e) in enumerate(emitters)
-        push!(of_dataset[e.dataset], i)
+    pieces = [Int[] for _ in 1:maximum(parts; init = 0)]
+    for (i, p) in enumerate(parts)
+        push!(pieces[p], i)
     end
-    datasets = Int[]                 # of each group; the slices first, then the mixed groups
+    most = clamp(400 ÷ max(1, length(pieces)), 2, 8)
     slices = Vector{Int}[]
-    mixed = Vector{Int}[]
-    mixed_datasets = Int[]
-    most = parts * clamp(400 ÷ (smld.n_datasets * parts), 2, 8)
-    for (d, I) in enumerate(of_dataset)
-        length(I) >= _SLICE_MIN_LOCS || continue
+    for I in pieces
         sort!(I; by = i -> emitters[i].frame)
-        q = clamp(length(I) ÷ _SLICE_MIN_LOCS, 1, most)
-        part(r, m) = cld(r * m, length(I))      # which of m equal parts in time holds the r-th
+        q = min(length(I) ÷ _SLICE_MIN_LOCS, most)
         for k in 1:q
-            push!(slices, [I[r] for r in eachindex(I) if part(r, q) == k])
-            push!(datasets, d)
-        end
-        q >= 2 || continue
-        for k in 1:q
-            push!(mixed, [I[r] for r in eachindex(I) if mod1(part(r, 10q), q) == k])
-            push!(mixed_datasets, d)
+            push!(slices, I[(1 + (k - 1) * length(I) ÷ q):(k * length(I) ÷ q)])
         end
     end
-    isempty(mixed) && return none
+    m = length(slices)
+    m >= 2 || return (largest = NaN, chance = NaN, slices = TimeSlice[])
+
+    # The groups for the chance level: ten runs each, so a blink stays in one group
+    in_time = reduce(vcat, pieces)
+    run = minimum(length, slices) ÷ 10
+    even(g) = reduce(vcat, [in_time[floor(Int, (t + mod(g * _GOLDEN, 1)) / 10 * (length(in_time) - run)) .+ (1:run)] for t in 0:9])
+    groups = vcat(slices, [even(g) for g in 1:m])
 
     density = 1 ./ _occupancy_weights(smld)     # localizations within _OCC_SEP of each
     partners = _Partners(emitters, density)
-    shifts = Vector{NTuple{2, Float64}}(undef, length(slices) + length(mixed))
-    for (before, groups) in ((0, slices), (length(slices), mixed))
-        group_of = zeros(Int, N)
-        for (g, I) in enumerate(groups)
-            group_of[I] .= g
-        end
-        Threads.@threads for g in eachindex(groups)
-            shifts[before + g] = _partner_shift(groups[g], g, group_of, emitters, density, partners)
-        end
+    shifts = Vector{NTuple{2, Float64}}(undef, 2m)
+    Threads.@threads for g in eachindex(groups)
+        shifts[g] = _partner_shift(groups[g], emitters, density, partners)
     end
 
-    n = length(slices)
-    found = [TimeSlice((datasets[k], emitters[slices[k][1]].frame:emitters[slices[k][end]].frame,
-                        length(slices[k]), shifts[k]...)) for k in 1:n]
-    chance = 0.0
-    for d in unique(mixed_datasets)
-        own = filter(s -> !isnan(s[1]), shifts[n .+ findall(==(d), mixed_datasets)])
-        length(own) >= 2 || continue
-        cx, cy = median(first.(own)), median(last.(own))
-        scale = sqrt(length(own) / (length(own) - 1))
-        chance = max(chance, scale * maximum(hypot(sx - cx, sy - cy) for (sx, sy) in own))
-    end
-    chance > 0 || return (; none..., slices = found)
+    found = [TimeSlice((emitters[I[1]].dataset, emitters[I[1]].frame:emitters[I[end]].frame, length(I), s...))
+             for (I, s) in zip(slices, shifts)]
+    seen = filter(s -> !isnan(s[1]), shifts[(m + 1):end])
+    length(seen) >= 2 || return (largest = NaN, chance = NaN, slices = found)
+    cx, cy = median(first.(seen)), median(last.(seen))
+    chance = maximum(hypot(sx - cx, sy - cy) for (sx, sy) in seen)
     largest = maximum((hypot(s.x, s.y) for s in found if !isnan(s.x)); init = 0.0)
     return (largest = largest, chance = chance, slices = found)
 end
@@ -110,8 +95,7 @@ struct _Partners
 end
 
 function _Partners(emitters, density::Vector{Float64})
-    # The golden ratio's multiples modulo 1 spread any run of indices evenly over [0, 1)
-    keep = [i for i in eachindex(emitters) if mod(i * 0.6180339887498949, 1) * density[i] < _CC_MAXCOUNT]
+    keep = [i for i in eachindex(emitters) if mod(i * _GOLDEN, 1) * density[i] < _CC_MAXCOUNT]
     x0 = Float64(minimum(e.x for e in emitters))
     strip = [floor(Int, (emitters[i].x - x0) / _SLICE_RANGE) + 1 for i in keep]
     order = sortperm([(strip[k], emitters[keep[k]].y) for k in eachindex(keep)])
@@ -125,9 +109,9 @@ function _Partners(emitters, density::Vector{Float64})
 end
 
 """
-    _partner_shift(group, g, group_of, emitters, density, partners) -> (x, y)
+    _partner_shift(group, emitters, density, partners) -> (x, y)
 
-Shift (μm) of the localizations `group` from those outside it (`group_of` is not `g`): the
+Shift (μm) of the localizations `group` from all others: the
 peak of the histogram of position differences up to `_SLICE_RANGE` along x and y, smoothed
 by 20 nm. A site localized many times within the group counts as about `_CC_MAXCOUNT`
 localizations, as among the `partners`, so neither one bright site nor scattered false
@@ -135,11 +119,12 @@ localizations decide the peak. The group's localizations are taken in up to five
 about 100, each spread evenly over it, until `_SLICE_PAIRS` pairs are counted: dense data
 need no more. `NaN`s without any partner in range.
 """
-function _partner_shift(group::Vector{Int}, g::Int, group_of::Vector{Int}, emitters,
-                        density::Vector{Float64}, partners::_Partners)
+function _partner_shift(group::Vector{Int}, emitters, density::Vector{Float64}, partners::_Partners)
+    in_group = falses(length(emitters))
+    in_group[group] .= true
     c = round(Int, _SLICE_RANGE / _SLICE_BIN) + 2       # the bin of a zero difference
     H = zeros(2c - 1, 2c - 1)
-    share = length(group) / length(group_of)
+    share = length(group) / length(emitters)
     step = cld(length(group), 100)
     pairs = 0
     (; x, y, id, starts, x0) = partners
@@ -153,7 +138,7 @@ function _partner_shift(group::Vector{Int}, g::Int, group_of::Vector{Int}, emitt
                 below = searchsortedfirst(view(y, in_strip), yi - _SLICE_RANGE) - 1
                 for j in (starts[k] + below):last(in_strip)
                     y[j] > yi + _SLICE_RANGE && break
-                    (abs(xi - x[j]) > _SLICE_RANGE || group_of[id[j]] == g) && continue
+                    (abs(xi - x[j]) > _SLICE_RANGE || in_group[id[j]]) && continue
                     a = round(Int, (xi - x[j]) / _SLICE_BIN) + c
                     b = round(Int, (yi - y[j]) / _SLICE_BIN) + c
                     H[a, b] += w
@@ -200,5 +185,24 @@ function _warn_slices(check)
           "$(nm(check.largest)) nm (by chance: $(nm(check.chance)) nm). The drift is not one the fitted polynomials follow, " *
           "or the stage jumped. Fit one long movie in chunks, or in shorter ones (dataset_mode=:continuous with " *
           "chunk_frames or n_chunks); split the data at a jump. All slices: info.slices")
+    return nothing
+end
+
+"""
+    _warn_sparse(counts, checked)
+
+Warn when pieces fitted by themselves (datasets, or chunks; `counts` localizations each) hold
+fewer than `_SLICE_MIN_LOCS`, or when the data give no two slices to compare (`checked` is
+`false`): the check then says nothing about them, and a fit on so few localizations can end
+micrometers off with `converged = true`. Pieces without localizations are not counted.
+"""
+function _warn_sparse(counts::Vector{Int}, checked::Bool)
+    counts = filter(>(0), counts)
+    few = count(<(_SLICE_MIN_LOCS), counts)
+    (few > 0 || !checked) && !isempty(counts) || return nothing
+    @warn("SMLMDriftCorrection: too few localizations to check the correction: $few of $(length(counts)) datasets or " *
+          "chunks hold fewer than $_SLICE_MIN_LOCS (the fewest $(minimum(counts)), in all $(sum(counts))). A drift fitted to so few " *
+          "can be wrong by micrometers without another sign. Use fewer chunks (at least about 500 " *
+          "localizations each) or a lower degree, and compare the result with the uncorrected data")
     return nothing
 end

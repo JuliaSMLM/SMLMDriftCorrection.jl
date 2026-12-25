@@ -42,9 +42,9 @@ A drift that a polynomial of the chosen `degree` cannot follow (for example a li
 For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning:
 
 ```julia
-# Split into ~4000-frame chunks: round(n_frames / 4000) equal chunks, the last
-# taking the remainder (5999 frames stay one chunk)
-config = DriftConfig(dataset_mode=:continuous, chunk_frames=4000)
+# Split into ~2500-frame chunks: round(n_frames / 2500) equal chunks, the last
+# taking the remainder (3749 frames stay one chunk)
+config = DriftConfig(dataset_mode=:continuous, chunk_frames=2500)
 
 # Or specify number of chunks
 config = DriftConfig(dataset_mode=:continuous, n_chunks=3)
@@ -103,14 +103,14 @@ info.roi_indices   # indices used for ROI subset (nothing if auto_roi=false, if 
 
 ### Check of the Corrected Data
 
-Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset is cut into slices of at least 200 localizations, consecutive in time (up to 8 per dataset or chunk, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison the same dataset is dealt into groups of the same size that are spread evenly over its frames, whose shifts show what arises by chance.
+Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset, or each chunk, is cut into slices of at least 200 localizations, consecutive in time (up to 8, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison, groups of the same size are spread evenly over all the data; their shifts show what arises by chance.
 
 A warning names the worst slice when its shift is over 15 nm and over twice the chance level. There are two usual reasons:
 
 - the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
 - the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.
 
-Partners are looked for within 1 μm along x and y, so a slice farther off is reported with some other large shift. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. `slice_error` is `NaN` with fewer than about 400 localizations. In 3D the check covers x and y, not z.
+Partners are looked for within 1 μm along x and y, so a slice farther off is reported with some other large shift. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. `slice_error` is `NaN` where the data give no two slices. In 3D the check covers x and y, not z.
 
 ### Drift Trajectory
 

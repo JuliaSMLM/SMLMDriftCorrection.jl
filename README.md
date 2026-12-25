@@ -79,7 +79,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.entropy` | Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets); already per localization, not a sum over them |
 | `info.history` | Entropy after the singlepass start and after each kept iteration, each per localization in nats like `info.entropy` (`:iterative` only; empty for `:fft` and `:singlepass`) |
 | `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
-| `info.slice_error` | Largest shift (μm) of a time slice of the corrected data from all other localizations; over 15 nm and over twice `info.slice_error_chance` (what arises by chance) logs a warning; `NaN` with too few localizations |
+| `info.slice_error` | Largest shift (μm) of a time slice of the corrected data from all other localizations; over 15 nm and over twice `info.slice_error_chance` (what arises by chance) logs a warning; `NaN` with too few localizations (a dataset or chunk with fewer than 200 logs a warning too) |
 | `info.slices` | Every slice and its shift: `(dataset, frames, n_locs, x, y)` |
 | `info.roi_indices` | Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation) |
 

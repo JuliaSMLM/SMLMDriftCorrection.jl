@@ -32,18 +32,19 @@ function rms_nm(corrected, truth)
 end
 
 shift(slice) = hypot(slice.x, slice.y)
+check_of(s) = DC._slice_check(s, [e.dataset for e in s.emitters])
 warns(check) = (logger = Test.TestLogger(); with_logger(() -> DC._warn_slices(check), logger); length(logger.logs) == 1)
 
 @testset "Slices of data without drift agree; a part that lies beside the rest is found" begin
     for seed in 1:3
         s = hexamers(seed)
-        still = DC._slice_check(s)
+        still = check_of(s)
         @test still.largest < 0.008
         @test 0 < still.chance < 0.008
         @test !warns(still)
         @test sum(q.n_locs for q in still.slices) == length(s.emitters)
 
-        late = DC._slice_check(moved(s, (d, t) -> t > 0.7 ? (0.03, -0.03) : (0.0, 0.0)))
+        late = check_of(moved(s, (d, t) -> t > 0.7 ? (0.03, -0.03) : (0.0, 0.0)))
         @test late.largest ≈ 0.042 atol = 0.008
         @test warns(late)
         @test all(first(q.frames) > 2000 for q in late.slices if shift(q) > 0.03)
@@ -54,7 +55,7 @@ end
 
 @testset "One dataset of four beside the others" begin
     s = moved(hexamers(4; density = 1.0, ndatasets = 4, nframes = 1000), (d, t) -> d == 3 ? (0.05, 0.0) : (0.0, 0.0))
-    check = DC._slice_check(s)
+    check = check_of(s)
     @test warns(check)
     @test all((shift(q) > 0.03) == (q.dataset == 3) for q in check.slices)
 end
@@ -62,9 +63,28 @@ end
 @testset "Too few localizations to judge" begin
     s = hexamers(5; density = 0.05, nframes = 2000)
     @test length(s.emitters) < 400
-    check = DC._slice_check(s)
+    check = check_of(s)
     @test isnan(check.largest) && isnan(check.chance) && isempty(check.slices)
     @test !warns(check)
+end
+
+@testset "Chunks with too few localizations are named" begin
+    # About 500 localizations in 8 chunks: a fit on some 60 can land a chunk micrometers off
+    s = hexamers(7; density = 0.2, nframes = 4000)
+    @test 400 < length(s.emitters) < 1000
+    @test_logs (:warn, r"too few localizations to check the correction: 8 of 8") match_mode = :any driftcorrect(s;
+        dataset_mode = :continuous, n_chunks = 8, degree = 1)
+    @test_logs min_level = Logging.Warn DC._warn_sparse([0, 200, 300], true)
+    @test_logs (:warn, r"1 of 2 datasets or chunks hold fewer than 200") DC._warn_sparse([0, 199, 300], true)
+    @test_logs (:warn, r"too few localizations") DC._warn_sparse([300], false)
+end
+
+@testset "Slices end where chunks end" begin
+    s = hexamers(8)
+    parts = [cld(4 * e.frame, s.n_frames) for e in s.emitters]
+    check = DC._slice_check(moved(s, (d, t) -> 0.25 < t <= 0.5 ? (0.0, 0.06) : (0.0, 0.0)), parts)
+    @test all(cld(4 * first(q.frames), s.n_frames) == cld(4 * last(q.frames), s.n_frames) for q in check.slices)
+    @test all((shift(q) > 0.03) == (1000 < first(q.frames) <= 2000) for q in check.slices)
 end
 
 @testset "driftcorrect warns when the polynomial cannot follow the movie, and not in chunks" begin

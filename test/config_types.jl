@@ -75,6 +75,7 @@ end
         @test info.dataset_mode == :continuous
         @test info.chunk_frames == 50
         @test info.n_chunks == 3
+        @test isnan(info.slice_error) && isnan(info.slice_error_chance) && isempty(info.slices)
     end
 
     info = DC.DriftInfo(; model, elapsed_s = 0.0, backend = :cpu, iterations = 1,
