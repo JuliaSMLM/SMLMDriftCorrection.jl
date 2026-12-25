@@ -41,6 +41,7 @@ does not show it.
 
 `largest` and `chance` are `NaN` where the data hold too few localizations for two slices, or
 where fewer than half of the slices find partners: hardly any molecule is then seen again.
+`chance` alone is `NaN` where the slices find partners and the groups do not.
 """
 function _slice_check(smld::SMLD, parts::Vector{Int})
     emitters = smld.emitters
@@ -77,10 +78,11 @@ function _slice_check(smld::SMLD, parts::Vector{Int})
              for (I, s) in zip(slices, shifts)]
     seen = filter(s -> !isnan(s[1]), shifts[(m + 1):end])
     judged = count(s -> !isnan(s.x), found)
-    length(seen) >= 2 && 2 * judged >= m || return (largest = NaN, chance = NaN, slices = found)
+    2 * judged >= m || return (largest = NaN, chance = NaN, slices = found)
+    largest = maximum(hypot(s.x, s.y) for s in found if !isnan(s.x))
+    length(seen) >= 2 || return (largest = largest, chance = NaN, slices = found)
     cx, cy = median(first.(seen)), median(last.(seen))
     chance = maximum(hypot(sx - cx, sy - cy) for (sx, sy) in seen)
-    largest = maximum(hypot(s.x, s.y) for s in found if !isnan(s.x))
     return (largest = largest, chance = chance, slices = found)
 end
 
@@ -197,11 +199,12 @@ end
     _warn_slices(check, quality)
 
 Warn when the largest slice shift of a finished correction (`_slice_check`) is over
-`_SLICE_LIMIT` and over twice what arises by chance: part of the data then lies beside the
-rest, although the fit converged.
+`_SLICE_LIMIT` and over twice what arises by chance (where that is known): part of the data then
+lies beside the rest, although the fit converged.
 """
 function _warn_slices(check, quality::Symbol)
-    limit = max(_SLICE_LIMIT, 2 * check.chance)
+    known = !isnan(check.chance)
+    limit = known ? max(_SLICE_LIMIT, 2 * check.chance) : _SLICE_LIMIT
     check.largest > limit || return nothing       # false also for NaN
     off = [s for s in check.slices if hypot(s.x, s.y) > limit]
     worst = argmax(s -> hypot(s.x, s.y), off)
@@ -212,7 +215,8 @@ function _warn_slices(check, quality::Symbol)
         "chunks, or in shorter ones (dataset_mode=:continuous with chunk_frames or n_chunks); split the data at a jump"
     @warn("SMLMDriftCorrection: after the correction, $(length(off)) of $(length(check.slices)) time slices lie " *
           "more than $(nm(limit)) nm from the rest of the data. The worst is dataset $(worst.dataset), frames $(worst.frames): " *
-          "$(nm(check.largest)) nm (by chance: $(nm(check.chance)) nm). $why. All slices: info.slices")
+          "$(nm(check.largest)) nm ($(known ? "by chance: $(nm(check.chance)) nm" : "too few molecules return to tell what arises by chance")). " *
+          "$why. All slices: info.slices")
     return nothing
 end
 

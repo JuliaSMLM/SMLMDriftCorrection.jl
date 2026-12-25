@@ -135,3 +135,14 @@ end
     (_, info2) = @test_logs (:warn, r"time slices lie more than") match_mode = :any driftcorrect(s, info)
     @test info2.slice_error > 0.015 && info2.slice_error_chance > 0 && !isempty(info2.slices)
 end
+
+@testset "Slices that lie beside each other, where chance cannot be told, warn" begin
+    # 392 molecules 2 μm apart, seen once; the first 8 seen again at the end, 100 nm off
+    once = [(1.0 + 2 * ((k - 1) % 20), 1.0 + 2 * ((k - 1) ÷ 20)) for k in 1:392]
+    seen = vcat(once, [(x + 0.1, y) for (x, y) in once[1:8]])
+    s = BasicSMLD([Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = k, dataset = 1)
+                   for (k, (x, y)) in enumerate(seen)], IdealCamera(1:640, 1:640, 0.1), 400, 1, Dict{String,Any}())
+    (_, info) = @test_logs (:warn, r"100 nm \(too few molecules return to tell") match_mode = :any driftcorrect(s; quality = :fft)
+    @test info.slice_error ≈ 0.1 atol = 0.005
+    @test isnan(info.slice_error_chance)
+end
