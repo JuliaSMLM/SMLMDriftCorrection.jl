@@ -109,7 +109,7 @@ A localization fit that failed often leaves an uncertainty of `Inf`, `NaN` or 0 
 
 Every call of `driftcorrect` ends with a check that uses no drift model. Each dataset, or each chunk, is cut into slices of at least 200 localizations, consecutive in time (up to 8, fewer in very long data), and each slice is compared with all other localizations: its shift, in x and y, is where the position differences pile up. After a right correction all shifts are near zero. For comparison, groups of the same size are spread evenly over all the data; their shifts show what arises by chance.
 
-A warning names the worst slice when its shift is over 15 nm and over twice the chance level. When molecules return so rarely that the groups find no partners, the chance level is `NaN` and the warning goes by the 15 nm alone. There are two usual reasons:
+A warning names the worst slice when its shift is over 15 nm and over twice the chance level. When molecules return so rarely that the groups find no partners, the chance level is `NaN` and the warning goes by the 15 nm alone. The chance level is measured on the same corrected data and rises where many datasets each keep some drift: with 20 such datasets the check often stays silent. There are two usual reasons:
 
 - the drift within a dataset is not one the polynomial follows: use chunks, or a higher `degree`;
 - the stage jumped: split the data at that frame. A polynomial smooths a jump, in chunks too.

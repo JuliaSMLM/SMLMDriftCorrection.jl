@@ -394,23 +394,28 @@ end
 """
 Histogram ROI shared by two SMLDs for cross-correlation, in the coordinate type `T`
 (Float32 emitters need a Float32 ROI; `histimage2D/3D` take one `T` for coordinates,
-ROI and bin size). x/y: the camera field. z (3D): the z range of *both* SMLDs, padded by at
+ROI and bin size). x/y: the field of both cameras. z (3D): the z range of *both* SMLDs, padded by at
 least two bins on each side, on bin edges counted from the whole μm below the data. The
 padding keeps localizations on the lower bound, which `histimage3D`'s 1-based binning drops,
 and leaves the peak fit its window when the stack is one plane thin. The depth follows the
 data because rounding it out to whole μm doubled the memory of a 1 μm stack centered on zero.
 """
 function _shared_cc_roi(smld1::SMLD, smld2::SMLD, n_dims::Int, ::Type{T}, histbinsize) where {T}
-    cam = smld1.camera
-    n_dims == 2 && return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
-                            cam.pixel_edges_y[1], cam.pixel_edges_y[end]]
+    field = _shared_field(smld1, smld2)
+    n_dims == 2 && return T[field...]
     zmin = min(minimum(e.z for e in smld1.emitters), minimum(e.z for e in smld2.emitters))
     zmax = max(maximum(e.z for e in smld1.emitters), maximum(e.z for e in smld2.emitters))
     edge = floor(zmin) - histbinsize
     lo = edge + (floor((zmin - edge) / histbinsize) - 3) * histbinsize
     hi = edge + (ceil((zmax - edge) / histbinsize) + 3) * histbinsize
-    return T[cam.pixel_edges_x[1], cam.pixel_edges_x[end],
-             cam.pixel_edges_y[1], cam.pixel_edges_y[end], lo, hi]
+    return T[field..., lo, hi]
+end
+
+"Field (x_min, x_max, y_min, y_max) that covers those of the cameras of both SMLDs, which can differ between two channels."
+function _shared_field(smld1::SMLD, smld2::SMLD)
+    (x1, x2) = (smld1.camera.pixel_edges_x, smld2.camera.pixel_edges_x)
+    (y1, y2) = (smld1.camera.pixel_edges_y, smld2.camera.pixel_edges_y)
+    return (min(x1[1], x2[1]), max(x1[end], x2[end]), min(y1[1], y2[1]), max(y1[end], y2[end]))
 end
 
 """
@@ -445,13 +450,7 @@ function findshift(smld1::T, smld2::T;
     coord_type = typeof(smld1.emitters[1].x)
     histbinsize = coord_type(histbinsize)
 
-    # Compute the histogram images (assume the same size for both images).
-    if smld1.camera.pixel_edges_x[1]   != smld2.camera.pixel_edges_x[1]   ||
-       smld1.camera.pixel_edges_x[end] != smld2.camera.pixel_edges_x[end] ||
-       smld1.camera.pixel_edges_y[1]   != smld2.camera.pixel_edges_y[1]   ||
-       smld1.camera.pixel_edges_y[end] != smld2.camera.pixel_edges_y[end]
-        error("Images must have the same size.")
-    end
+    # Compute the histogram images, both over the field that the two cameras cover together.
     ROI = _shared_cc_roi(smld1, smld2, n_dims, coord_type, histbinsize)
     smld1_x = [e.x for e in smld1.emitters]
     smld1_y = [e.y for e in smld1.emitters]
@@ -569,12 +568,6 @@ function findshift_damped(smld1::T, smld2::T;
     histbinsize = coord_type(histbinsize)
 
     # Build histogram images (same as findshift)
-    if smld1.camera.pixel_edges_x[1]   != smld2.camera.pixel_edges_x[1]   ||
-       smld1.camera.pixel_edges_x[end] != smld2.camera.pixel_edges_x[end] ||
-       smld1.camera.pixel_edges_y[1]   != smld2.camera.pixel_edges_y[1]   ||
-       smld1.camera.pixel_edges_y[end] != smld2.camera.pixel_edges_y[end]
-        error("Images must have the same size.")
-    end
 
     ROI = _shared_cc_roi(smld1, smld2, n_dims, coord_type, histbinsize)
 
@@ -706,7 +699,7 @@ cross-correlations use uncapped Gaussian-rendered images.
 Algorithm:
 1. Global CC shift to coarsely align
 2. Divide overlapping FOV into grid_n × grid_n tiles, automatically reducing the
-   grid (no lower than 2 × 2) if the smaller dataset averages fewer than min_locs per tile
+   grid (no lower than 2 × 2) if the smaller dataset averages fewer than min_locs per tile there
 3. For each tile with at least min_locs in both SMLDs: CC shift and normalized CC quality
 4. Weighted least-squares affine fit: Δx = a*x + b*y + c,  Δy = d*x + e*y + f
    Weight = cc_quality * sqrt(min(n1, n2))
@@ -739,7 +732,8 @@ function find_affine_shift_field(smld1::S, smld2::S;
     fov_ymax = min(maximum(y1), maximum(y2))
 
     # Auto-reduce grid for small datasets to ensure enough locs per tile
-    min_total = min(length(x1), length(x2))
+    inside(x, y) = count(i -> fov_xmin <= x[i] <= fov_xmax && fov_ymin <= y[i] <= fov_ymax, eachindex(x))
+    min_total = min(inside(x1, y1), inside(x2, y2))
     effective_grid_n = grid_n
     while effective_grid_n > 2 && min_total / (effective_grid_n^2) < min_locs
         effective_grid_n -= 1

@@ -319,11 +319,10 @@ end
     @test iw.roi_indices == i3.roi_indices
 end
 
-@testset "A refused camera field throws without an error record" begin
-    other = cc_fixture(points, [(0.0, 0.0)]; camera = IdealCamera(1:13, 1:12, 0.1))
+@testset "A refused input throws without an error record" begin
     @test_logs min_level = Logging.Error begin
-        cause = failure_root(() -> align_smld([smlds[1], other]; method = :entropy, maxn = 3))
-        @test cause isa ErrorException && occursin("Images must have the same size", cause.msg)
+        cause = failure_root(() -> DC.findshift(smlds[1], filter_emitters(smlds[1], Int[])))
+        @test cause isa ErrorException && occursin("no emitters", cause.msg)
     end
 end
 
