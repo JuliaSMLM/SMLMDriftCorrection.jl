@@ -330,17 +330,23 @@ spread evenly and the one found 200 nm beside `shift` (median of four sides): in
 probability of `k` sites or more where `m` are expected is at most `exp(-(k log(k / m) - k + m))` (Chernoff, Poisson).
 """
 function _chance(sites::Vector{_Sites}, shift::Vector{Float64})
-    beside = [shift .+ 0.2 .* (axis .== eachindex(shift)) .* side for axis in 1:2 for side in (-1, 1)]
-    chance(s, k, m) = log(s.places) - (k > m ? k * log(k / m) - k + m : 0.0)
     (least, entry) = (Inf, 1)
     for (j, s) in enumerate(sites)
         k = _matched(s, shift)
-        chance(s, k, s.expected) < least || continue        # more expected beside the shift can only raise it
-        step = max(1, length(s.w) ÷ 10_000)                 # about 10,000 localizations are enough for this number
-        value = chance(s, k, max(s.expected, median(_matched(s, moved; step) for moved in beside)))
+        _log_shifts(s.places, k, s.expected) < least || continue        # more expected beside the shift can only raise it
+        value = _log_shifts(s.places, k, max(s.expected, _beside(s, shift)))
         value < least && ((least, entry) = (value, j))
     end
     return (least, entry)
+end
+
+"Logarithm of how many of `places` shifts bring `k` sites or more together where `m` are expected (Chernoff bound, Poisson)."
+_log_shifts(places, k, m) = log(places) - (k > m ? k * log(k / m) - k + m : 0.0)
+
+"Sites on the reference 200 nm beside `shift`, median of four sides, from about 10,000 localizations."
+function _beside(s::_Sites, shift::Vector{Float64})
+    step = max(1, length(s.w) ÷ 10_000)
+    return median(_matched(s, shift .+ 0.2 .* (axis .== eachindex(shift)) .* side; step) for axis in 1:2 for side in (-1, 1))
 end
 
 """
@@ -435,13 +441,21 @@ end
 # --- Datasets of driftcorrect that share only a few sites seen many times ---
 
 """
-Whether `shift` brings more sites of the dataset `sd` onto the others, `ref`, than chance does, beyond doubt, over all sites.
-The number expected by chance is taken too large (each localization of `ref` as a site), which saves counting its sites.
+Whether `shift` brings more sites of the dataset `sd` onto the others, `ref`, than chance does, beyond doubt, over all sites:
+a quick test on about 2000 localizations of `sd` that ordinary data pass, without counting the sites of `ref`. As expected by
+chance counts twice the number beside the shift and 3 more, or the number if each localization of `ref` were a site, if that is less.
 """
 function _shown(ref::SMLD, sd::SMLD, tree, shift::Vector{Float64})
-    w, cells = _site_weights(sd), _cells(ref, sd, length(shift))
-    s = _Sites(ref, tree, sd, w, length(ref.emitters) * sum(w) / cells, 2^length(shift) * cells)
-    return first(_chance(_Sites[s], shift)) < _SURE
+    n = length(sd.emitters)
+    some = 1:max(1, n ÷ 2000):n
+    need = falses(n)
+    need[some] .= true
+    w = _occupancy_weights(sd, need; sep = 2 * _CC_VERIFY_RADIUS)[some]
+    cells = _cells(ref, sd, length(shift))
+    s = _Sites(ref, tree, filter_emitters(sd, collect(some)), w, 0.0, 2^length(shift) * cells)
+    beside = _beside(s, shift)
+    expected = max(beside, min(2 * beside + 3, length(ref.emitters) * sum(w) / cells))
+    return _log_shifts(s.places, _matched(s, shift), expected) < _SURE
 end
 
 """
