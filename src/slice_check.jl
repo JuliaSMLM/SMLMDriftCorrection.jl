@@ -24,6 +24,9 @@ const _SLICE_APART = 0.050
 "How far, in units of the noise, a peak over `_SLICE_APART` from zero must rise above the value at zero shift (`_clear_peak`)."
 const _SLICE_LEAD = 5.0
 
+"Fewest groups that give the chance level of the check (`_typical_largest`)."
+const _CHANCE_GROUPS = 20
+
 "Pairs of localizations that are enough for one slice's shift (`_partner_shift`)."
 const _SLICE_PAIRS = 1_000_000
 
@@ -40,9 +43,15 @@ correction. It is the shift of the slice's larger part: one off by a small part 
 does not show it.
 
 - `largest`: the largest slice shift (μm)
-- `chance`: the shift (μm) that arises without any drift: the largest distance from their
-  median of the shifts of as many groups, each as large as the smallest slice and spread
-  evenly over all the data
+- `chance`: the shift (μm) that arises without any drift, as the largest of as many slices:
+  from the distances from their median of the shifts of as many groups (at least
+  `_CHANCE_GROUPS`, `_typical_largest`), each as large as the smallest slice and spread evenly
+  over all the data. The shift found for each slice is taken off its localizations
+  first, and they are compared, as the slice was, with those outside it: otherwise drift
+  that is left in many datasets would smear the groups, and chance would come out as large
+  as the error. Of two such distances, against the other localizations as they are and with
+  the shifts of their slices taken off too, the smaller counts: drift left in the others
+  blurs the one, errors of the shifts the other
 - `slices`: the slices (`TimeSlice`); one that finds too few partners in range to tell has shift `NaN`
 
 `largest` and `chance` are `NaN` where the data hold too few localizations for two slices, or
@@ -71,25 +80,44 @@ function _slice_check(smld::SMLD, parts::Vector{Int})
     in_time = reduce(vcat, pieces)
     run = minimum(length, slices) ÷ 10
     even(g) = reduce(vcat, [in_time[floor(Int, (t + mod(g * _GOLDEN, 1)) / 10 * (length(in_time) - run)) .+ (1:run)] for t in 0:9])
-    groups = vcat(slices, [even(g) for g in 1:m])
 
     density = 1 ./ _occupancy_weights(smld)     # localizations within _OCC_SEP of each
-    partners = _Partners(emitters, density)
-    shifts = Vector{NTuple{2, Float64}}(undef, 2m)
-    Threads.@threads for g in eachindex(groups)
-        shifts[g] = _partner_shift(groups[g], emitters, density, partners)
+    x, y = [Float64(e.x) for e in emitters], [Float64(e.y) for e in emitters]
+    partners = _Partners(x, y, density)
+    slice_of = zeros(Int, length(emitters))
+    for (k, I) in enumerate(slices)
+        slice_of[I] .= k
     end
+    shifts = _partner_shifts(slices, x, y, slice_of, density, partners)
+    for (I, s) in zip(slices, shifts)
+        isnan(s[1]) && continue
+        x[I] .-= s[1]
+        y[I] .-= s[2]
+    end
+    groups = [even(g) for g in 1:max(m, _CHANCE_GROUPS)]
+    by_chance = [_typical_largest(_partner_shifts(groups, x, y, slice_of, density, others), m)
+                 for others in (partners, _Partners(x, y, density))]
 
     found = [TimeSlice((emitters[I[1]].dataset, emitters[I[1]].frame:emitters[I[end]].frame, length(I), s...))
              for (I, s) in zip(slices, shifts)]
-    seen = filter(s -> !isnan(s[1]), shifts[(m + 1):end])
     judged = count(s -> !isnan(s.x), found)
     2 * judged >= m || return (largest = NaN, chance = NaN, slices = found)
     largest = maximum(hypot(s.x, s.y) for s in found if !isnan(s.x))
-    length(seen) >= 2 || return (largest = largest, chance = NaN, slices = found)
+    known = filter(!isnan, by_chance)
+    return (largest = largest, chance = isempty(known) ? NaN : minimum(known), slices = found)
+end
+
+"""
+The largest distance from their median that `m` of the `shifts` typically have (the median over all choices of `m`; the
+largest of all where there are no more than `m`), `NaN`s left out; `NaN` where fewer than two are left. With two or three
+slices the largest shift of as many groups would be a matter of luck.
+"""
+function _typical_largest(shifts::Vector{NTuple{2, Float64}}, m::Int)
+    seen = filter(s -> !isnan(s[1]), shifts)
+    length(seen) >= 2 || return NaN
     cx, cy = median(first.(seen)), median(last.(seen))
-    chance = maximum(hypot(sx - cx, sy - cy) for (sx, sy) in seen)
-    return (largest = largest, chance = chance, slices = found)
+    far = sort!([hypot(sx - cx, sy - cy) for (sx, sy) in seen])
+    return far[ceil(Int, length(far) * 0.5^(1 / m))]
 end
 
 """
@@ -107,24 +135,33 @@ struct _Partners
     x0::Float64
 end
 
-function _Partners(emitters, density::Vector{Float64})
-    keep = [i for i in eachindex(emitters) if mod(i * _GOLDEN, 1) * density[i] < _CC_MAXCOUNT]
-    x0 = Float64(minimum(e.x for e in emitters))
-    strip = [floor(Int, (emitters[i].x - x0) / _SLICE_RANGE) + 1 for i in keep]
-    order = sortperm([(strip[k], emitters[keep[k]].y) for k in eachindex(keep)])
+function _Partners(xs::Vector{Float64}, ys::Vector{Float64}, density::Vector{Float64})
+    keep = [i for i in eachindex(xs) if mod(i * _GOLDEN, 1) * density[i] < _CC_MAXCOUNT]
+    x0 = minimum(xs)
+    strip = [floor(Int, (xs[i] - x0) / _SLICE_RANGE) + 1 for i in keep]
+    order = sortperm([(strip[k], ys[keep[k]]) for k in eachindex(keep)])
     counts = zeros(Int, maximum(strip; init = 0) + 1)
     counts[1] = 1
     for k in strip
         counts[k + 1] += 1
     end
     id = keep[order]
-    return _Partners([emitters[i].x for i in id], [emitters[i].y for i in id], id, cumsum(counts), x0)
+    return _Partners(xs[id], ys[id], id, cumsum(counts), x0)
+end
+
+"The shift of each of `groups` (`_partner_shift`)."
+function _partner_shifts(groups::Vector{Vector{Int}}, x, y, slice_of, density, partners::_Partners)
+    shifts = Vector{NTuple{2, Float64}}(undef, length(groups))
+    Threads.@threads for g in eachindex(groups)
+        shifts[g] = _partner_shift(groups[g], x, y, slice_of, density, partners)
+    end
+    return shifts
 end
 
 """
-    _partner_shift(group, emitters, density, partners) -> (x, y)
+    _partner_shift(group, xs, ys, slice_of, density, partners) -> (x, y)
 
-Shift (μm) of the localizations `group` from all others: the peak of the histogram of
+Shift (μm) of the localizations `group`, at `xs` and `ys`, from all others, each compared with those outside its own slice (`slice_of`): the peak of the histogram of
 position differences up to `_SLICE_RANGE` along x and y, smoothed by 20 nm. A site localized many times within the group counts as about `_CC_MAXCOUNT`
 localizations, as among the `partners`, so neither one bright site nor scattered false
 localizations decide the peak. The group's localizations are taken in up to five passes of
@@ -132,26 +169,26 @@ about 100, each spread evenly over it, until `_SLICE_PAIRS` pairs are counted: d
 need no more. `NaN`s where no peak stands out (`_clear_peak`): too few molecules of the group are
 seen again in the others to tell, or only farther off.
 """
-function _partner_shift(group::Vector{Int}, emitters, density::Vector{Float64}, partners::_Partners)
-    in_group = falses(length(emitters))
+function _partner_shift(group::Vector{Int}, xs::Vector{Float64}, ys::Vector{Float64}, slice_of::Vector{Int}, density::Vector{Float64}, partners::_Partners)
+    in_group = falses(length(xs))
     in_group[group] .= true
     c = round(Int, _SLICE_RANGE / _SLICE_BIN) + 2       # the bin of a zero difference
     H = zeros(2c - 1, 2c - 1)
-    share = length(group) / length(emitters)
+    share = length(group) / length(xs)
     step = cld(length(group), 100)
     pairs = 0
     (; x, y, id, starts, x0) = partners
     for pass in 1:min(step, 5)
         for i in @view group[pass:step:end]
             w = min(1.0, _CC_MAXCOUNT / (density[i] * share))
-            xi, yi = Float64(emitters[i].x), Float64(emitters[i].y)
+            xi, yi = xs[i], ys[i]
             strip = floor(Int, (xi - x0) / _SLICE_RANGE) + 1
             for k in max(strip - 1, 1):min(strip + 1, length(starts) - 1)
                 in_strip = starts[k]:(starts[k + 1] - 1)
                 below = searchsortedfirst(view(y, in_strip), yi - _SLICE_RANGE) - 1
                 for j in (starts[k] + below):last(in_strip)
                     y[j] > yi + _SLICE_RANGE && break
-                    (abs(xi - x[j]) > _SLICE_RANGE || in_group[id[j]]) && continue
+                    (abs(xi - x[j]) > _SLICE_RANGE || in_group[id[j]] || slice_of[id[j]] == slice_of[i]) && continue
                     a = round(Int, (xi - x[j]) / _SLICE_BIN) + c
                     b = round(Int, (yi - y[j]) / _SLICE_BIN) + c
                     H[a, b] += w
@@ -238,8 +275,9 @@ end
 
 Warn about what the check (`_slice_check`) cannot judge: pieces fitted by themselves (datasets,
 or chunks; `counts` localizations each) with fewer than `_SLICE_MIN_LOCS`, on which a fit can
-end micrometers off with `converged = true`, and slices that find too few partners among the
-other localizations. Pieces without localizations are not counted.
+end micrometers off with `converged = true`, slices that find too few partners among the
+other localizations, and data in which chance alone makes shifts over `_SLICE_APART` that no slice
+clearly exceeds. Pieces without localizations are not counted.
 """
 function _warn_unchecked(counts::Vector{Int}, check)
     counts = filter(>(0), counts)
@@ -258,6 +296,11 @@ function _warn_unchecked(counts::Vector{Int}, check)
               "$(first_alone.dataset), frames $(first_alone.frames)): too few of their molecules are seen again within " *
               "$(round(Int, _SLICE_RANGE)) μm to tell whether they lie beside the rest. The correction can be right or wrong; the data " *
               "do not say. Or these slices lie farther off")
+    end
+    if _SLICE_APART < check.chance && check.largest <= 2 * check.chance
+        @warn("SMLMDriftCorrection: the check of the correction cannot tell whether it is right: by chance alone, parts of these data come " *
+              "out up to $(round(Int, 1000 * check.chance)) nm beside the rest, and no time slice lies clearly farther off (the farthest " *
+              "$(round(Int, 1000 * check.largest)) nm). Too few molecules are seen again, or a dataset or chunk lies somewhere else")
     end
     return nothing
 end
