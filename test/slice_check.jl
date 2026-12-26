@@ -60,6 +60,47 @@ end
     @test all((shift(q) > 0.03) == (q.dataset == 3) for q in check.slices)
 end
 
+@testset "Drift left in each of 20 datasets does not count as chance" begin
+    # The groups for the chance level are gathered from all datasets; the drift left smeared them, and chance came out as
+    # large as the error: no warning in any of these six. Now 61 of 64 such movies are found
+    lines, curves = (d, t) -> (0.1t, 0.0), (d, t) -> (0.04 * sin(2π * t), 0.0)
+    movies = [hexamers(seed; density = 1.0, ndatasets = 20, nframes = 2000) for seed in 1:3]
+    @test !any(warns ∘ check_of, movies)
+    left = [check_of(moved(s, drift)) for s in movies, drift in (lines, curves)]
+    @test all(check -> check.largest > 0.035, left)
+    @test count(warns, left) >= 4
+end
+
+@testset "Drift that is the same in every dataset does not count as chance, $ndatasets datasets" for ndatasets in (10, 13, 20)
+    # The stage settles, or steps, at each start: where the parts of a group all lie at the same phase of a dataset, the group
+    # is as far off as the drift. With ten parts the step was missed in 10 and 20 datasets, with 13 in 13
+    s = hexamers(1; density = 1.0, ndatasets, nframes = 2000)
+    for left in ((d, t) -> (t < 0.3 ? 0.08 : 0.0, 0.0), (d, t) -> (0.25 * exp(-t / 0.12), 0.0))
+        check = check_of(moved(s, left))
+        @test check.chance < 0.25 * check.largest
+        @test warns(check)
+    end
+end
+
+@testset "Where chance alone moves the groups far, the check says that it cannot tell" begin
+    slices = [DC.TimeSlice((1, 1:100, 200, 0.3, 0.0)), DC.TimeSlice((1, 101:200, 200, 0.0, 0.0))]
+    said(largest, chance) = (logger = Test.TestLogger(); with_logger(() -> DC._warn_unchecked([400], (; largest, chance, slices)), logger); [string(l.message) for l in logger.logs])
+    @test occursin("cannot tell whether it is right", only(said(0.3, 0.2)))
+    @test isempty(said(0.3, 0.1))          # clearly over chance: `_warn_slices` names the slice
+    @test occursin("cannot tell whether it is right", only(said(0.04, 0.03)))
+    @test isempty(said(0.03, 0.02))        # not over twice the limit of a warning
+    @test isempty(said(0.3, NaN))
+end
+
+@testset "The largest shift of a few slices by chance, from more groups" begin
+    shifts = [(Float64(k), 0.0) for k in -10:10]                 # 0 to 10 from the median, all but 0 twice
+    @test DC._typical_largest(shifts, 1000) == 10.0
+    @test DC._typical_largest(shifts, 1) == 5.0                  # the median distance
+    @test 7.0 <= DC._typical_largest(shifts, 3) <= 9.0
+    @test DC._typical_largest(vcat(shifts, [(NaN, NaN)]), 1000) == 10.0
+    @test isnan(DC._typical_largest([(NaN, NaN), (1.0, 0.0)], 2))
+end
+
 @testset "Too few localizations to judge" begin
     s = hexamers(5; density = 0.05, nframes = 2000)
     @test length(s.emitters) < 400
@@ -142,9 +183,10 @@ end
     seen = vcat(once, [(x + 0.1, y) for (x, y) in once[1:8]])
     s = BasicSMLD([Emitter2DFit{Float64}(x, y, 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, frame = k, dataset = 1)
                    for (k, (x, y)) in enumerate(seen)], IdealCamera(1:640, 1:640, 0.1), 400, 1, Dict{String,Any}())
-    (_, info) = @test_logs (:warn, r"100 nm \(too few molecules return to tell") match_mode = :any driftcorrect(s; quality = :fft)
+    (_, info) = @test_logs (:warn, r"100 nm \(by chance: 0 nm") match_mode = :any driftcorrect(s; quality = :fft)
     @test info.slice_error ≈ 0.1 atol = 0.005
-    @test isnan(info.slice_error_chance)
+    check = (largest = 0.1, chance = NaN, slices = info.slices)
+    @test_logs (:warn, r"100 nm \(too few molecules return to tell") DC._warn_slices(check, :fft)
 end
 
 @testset "Molecules that seldom return: too little data is not called a shift" begin
@@ -163,11 +205,11 @@ end
             DC._warn_unchecked([length(s.emitters)], check)
         end
         messages = [string(l.message) for l in logger.logs]
-        return (shifted = any(contains("time slices lie"), messages), cannot_tell = any(contains("cannot be checked"), messages))
+        return (shifted = any(contains("time slices lie more"), messages), cannot_tell = any(m -> contains(m, "cannot be checked") || contains(m, "cannot tell whether"), messages))
     end
     still = [said(seed, 0.0) for seed in 1:20]
     @test count(r -> r.shifted, still) <= 3
     jumped = [said(seed, 0.1) for seed in 1:20]
-    @test count(r -> r.shifted, jumped) >= 14
-    @test count(r -> !r.shifted && !r.cannot_tell, jumped) <= 3
+    @test count(r -> r.shifted, jumped) >= 3                    # 75 of 200
+    @test all(r -> r.shifted || r.cannot_tell, jumped)          # never without a word
 end

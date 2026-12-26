@@ -74,7 +74,7 @@ Output metadata from drift correction. Returned as second element of tuple.
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subset (`nothing` if `auto_roi=false`, if `auto_roi`'s region is refused, and for every continuation)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic (intra_summary, intra_per_dataset, inter)
 - `slice_error::Float64`: Largest shift (μm, x and y) of a time slice of the corrected data (at least 200 localizations) from all other localizations. Over 15 nm and over twice `slice_error_chance` logs a warning: the polynomials do not follow the drift (use chunks), or the stage jumped. `NaN` with too few localizations; a dataset or chunk with fewer than 200 logs a warning of its own
-- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames; `NaN` where these find no partners (the warning then goes by the 15 nm alone)
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the same size spread evenly over the frames, with each slice's own shift taken off; `NaN` where these find no partners (the warning then goes by the 15 nm alone)
 - `slices::Vector{TimeSlice}`: Every slice, `(dataset, frames, n_locs, x, y)` with its shift in μm
 
 ### AlignConfig
