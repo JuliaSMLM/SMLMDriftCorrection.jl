@@ -89,6 +89,7 @@ AlignInfo <: AbstractSMLMInfo (output struct with shifts, transforms, timing)
 - `crosscorr.jl`: Cross-correlation helpers (`findshift` with optional `maxcount` bin cap, `histimage2D`, `crosscorr2D`; `_shared_cc_roi` builds the histogram ROI: the field of both cameras in x/y, both SMLDs' z range padded by three bins in 3D; 3D correlations run in single precision)
 - `roi_selection.jl`: Auto-ROI subsampling (`calculate_n_locs_required`, `find_dense_roi`)
 - `affine.jl`: Affine (similarity) transform functions: `apply_affine_2d/3d`, `correct_affine_2d/3d`, `apply_affine_transform!`
+- `joint.jl`: the joint fit (`quality = :joint`), see Joint Fit
 - `align.jl`: `align_smld()` for alignment of independent SMLDs (shift or affine transform)
 - `typedefs.jl`: Abstract types, `InterShift`, `DriftInfo`, `AlignConfig`, `AlignInfo`, `AbstractAlignTransform`, `ShiftTransform`, `AffineTransform2D/3D`
 
@@ -146,6 +147,21 @@ With three or more datasets, the reference (DS1) is included so a misaligned ref
 - `:fft`: Fast cross-correlation only (about 2 to 4 times faster than `:singlepass` since the exact derivatives; no drift within a dataset); ignores `dataset_mode`
 - `:singlepass` (default): Single pass of intra then inter correction
 - `:iterative`: Full intra↔inter refinement, one inter pass per iteration (registered: a CC-primary pass; continuous: in-place inter refine, no per-iteration re-chain). Convergence trips when the max change across **both** inter and intra parameters falls below `convergence_tol`. In **both** modes an entropy **cost-plateau** early exit also applies (relative improvement of the entropy's drift-dependent part < `_ENTROPY_REL_TOL`=1e-4; a pass that raises the entropy ends the loop, see "Entropy self term" (5)): a movement-only test can run to the iteration cap at ~0% gain whenever the cost sits in a near-flat basin — registered via merged-cloud entropy blindness (above), continuous because the CC-seeded singlepass already solves the alignment so the iterate loop only wobbles params below the entropy scale. (This previously mis-reported `converged=false` on flat-basin continuous runs that had in fact reached the entropy floor — fixed in 0.2.8 by extending the plateau exit to continuous mode.)
+
+- `:joint`: one fit of all intra polynomials and inter shifts together (`_driftcorrect_joint!`, `joint.jl`), registered and continuous, 2D and 3D
+
+### Joint Fit (`:joint`)
+
+Maximizes over all coefficients `θ` (shift and polynomials × datasets × axes) the sum over localizations of `log(1 + sum of overlaps with the others)`, less a Cauchy pull on the polynomial coefficients. Each constant below was set by simulated movies with known drift and by recordings of which half the molecules were left out of the fit; change none without both.
+
+- `_link_datasets`: start. Band-passed cross-correlations of all pairs of datasets, linked greedily; a link needs a peak `_CLEAR` = 2 times any other. Not clear: a group of its own, kept where measured.
+- `_climb`: L-BFGS on top of the weighted least-squares step of all coefficients (majorize-minimize: never lowers the value). The plain steps creep on dense data and ended up to 2 nm early.
+- `_with_clear_drift`: climbed with the pull from the start and without it at first; a dataset takes the second only on a gain over `_CLEAR_GAIN`. With the pull alone one straight movie of 672 was held at zero drift (60 nm off); without it, datasets of a few dozen localizations take invented drift.
+- `_with_wide_pull`, `_pull`: the size of the pull from the data. At a fixed 3 nm, drift of 30 nm in every dataset was shrunk (3.5 instead of 2.5 nm left).
+- `_MISFIT` = 5 nm is added to every localization, not to a bead that lasts its dataset. Without it the fit reaches a higher maximum on sparse recordings, and the molecules left out come together less well: chance peaks. A stronger pull does not help there.
+- A pair counts by the height of its normal distribution, so that a few joined beads (sub-nm precision) are not outvoted by the chance pairs of thousands of molecules; `_link_on_beads` places datasets that share only beads after a first climb, and the climb goes on from there without widening the distances.
+- `_GAP`: in continuous mode the end of a chunk's drift is pulled to the start of the next.
+- Parts of the pair sum are fixed in number (`_near`), so the answer does not depend on the number of threads. `_near` draws partners by the golden ratio, always the same, so that the repeated climb settles.
 
 ### Dataset Modes
 

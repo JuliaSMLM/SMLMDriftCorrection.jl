@@ -4,15 +4,15 @@
     driftcorrect(smld; kwargs...) -> (corrected_smld, info)
     driftcorrect(smld, config::DriftConfig) -> (corrected_smld, info)
 
-Main interface for drift correction. Uses Legendre polynomial model with
-entropy-based cost function and adaptive KDTree neighbor building.
+Main interface for drift correction. Uses a Legendre polynomial model of the drift within
+each dataset and a shift of each dataset.
 
 # Arguments
 - `smld`: SMLD structure containing (X, Y) or (X, Y, Z) localization coordinates (μm)
 - `config`: Optional `DriftConfig` struct (alternative to keyword arguments)
 
 # Keyword Arguments
-- `quality=:singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`)
+- `quality=:singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`, `:joint`)
 - `degree=2`: Polynomial degree for intra-dataset drift model
 - `dataset_mode=:registered`: selects the inter-dataset algorithm (`quality=:fft` ignores it):
     - `:registered`: datasets are independent acquisitions (CC-primary inter alignment)
@@ -21,12 +21,12 @@ entropy-based cost function and adaptive KDTree neighbor building.
   `round(n_frames / chunk_frames)` equal chunks, the last taking the remainder (5999 frames
   with `chunk_frames=4000` stay one chunk). Registered mode ignores it with a warning
 - `n_chunks=0`: Alternative to chunk_frames - specify number of chunks per dataset
-- `maxn=100`: Maximum number of neighbors for entropy calculation
+- `maxn=100`: Maximum number of neighbors for entropy calculation (under `:joint` only that of `info.entropy`)
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
 - `warm_start=nothing`: Previous model for warm starting optimization. It takes the input's
   frame counts; datasets the input has beyond the model's start at zero. A model of other
-  spatial dimensions throws an `ArgumentError`. Under `:singlepass` and `:iterative` its
+  spatial dimensions throws an `ArgumentError`. Under `:singlepass`, `:iterative` and `:joint` its
   coefficients only seed the fit. Under `:fft`, which fits no intra drift, its intra polynomials
   are applied, not fitted, after being rescaled to the input's frame counts (stretched in time
   when the lengths differ), so a warm model for `:fft` must describe this acquisition's drift
@@ -47,16 +47,17 @@ them, and they are corrected like the others.
 - `:fft`: Fast cross-correlation only (about 2 to 4 times faster than `:singlepass`; no drift within a dataset)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
 - `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
+- `:joint`: One fit of the drift within all datasets and of the shifts between them, on all localizations together, in 2D and 3D and in both dataset modes. The most accurate on sparse data, and faster than `:singlepass`. Join the localizations of each blink over frames first (SMLMFrameConnection.jl): each counts as an independent observation. Threaded; the answer does not depend on the number of threads
 
 # Returns
 Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
 - `model`: Fitted drift model (LegendrePolynomial)
 - `elapsed_s`: Wall time in seconds
 - `backend`: Computation backend (`:cpu`)
-- `iterations`: Number of iterations completed
+- `iterations`: Number of iterations completed (`:joint`: repeats of the last climb)
 - `converged`: Whether convergence was achieved
 - `entropy`: Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets)
-- `history`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for `:fft` and `:singlepass`)
+- `history`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for the other tiers)
 - `residual_correlation`: Position-frame correlation diagnostic on corrected data; see [`position_frame_correlation`](@ref)
 - `slice_error`, `slice_error_chance`, `slices`: How far the time slices of the corrected data lie from the rest; see [`DriftInfo`](@ref)
 
@@ -130,8 +131,8 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     maxn >= 1 || throw(ArgumentError("maxn must be at least 1 (neighbors per localization), got $maxn"))
 
     # Validate quality tier
-    if quality ∉ (:fft, :singlepass, :iterative)
-        error("Unknown quality: $quality. Use :fft, :singlepass, or :iterative")
+    if quality ∉ (:fft, :singlepass, :iterative, :joint)
+        error("Unknown quality: $quality. Use :fft, :singlepass, :iterative, or :joint")
     end
 
     # Validate dataset_mode
@@ -241,6 +242,8 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         result = _driftcorrect_fft!(driftmodel, smld_estimation, dataset_mode, verbose; warned)
     elseif quality == :singlepass
         result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init, warned)
+    elseif quality == :joint
+        result = _driftcorrect_joint!(driftmodel, smld_estimation, dataset_mode, verbose)
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
                                           max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
@@ -308,7 +311,8 @@ Corrections preserve the input's dataset and frame numbering. The returned `hist
 `iterations` describe this call: the history starts at the entropy of the model it was given,
 on this input and `maxn`, counted as the first iteration. A `:fft` result holds no drift within
 the datasets, so its continuation begins with the fits of `:singlepass`, and the history starts
-after them. Continuation fits all localizations, so `roi_indices` is `nothing`.
+after them. Continuation fits all localizations, so `roi_indices` is `nothing`. It runs the passes of `:iterative` whatever
+the tier of `info`: to go on from a `:joint` result with the joint fit, call `driftcorrect(smld; quality=:joint, warm_start=info.model)`.
 
 # Keyword Arguments
 - `dataset_mode=info.dataset_mode`: Dataset mode (`:registered` or `:continuous`)

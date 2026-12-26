@@ -207,7 +207,7 @@ end
     @test all(full.camera.pixel_edges_x[1] < e.x < full.camera.pixel_edges_x[end] &&
               full.camera.pixel_edges_y[1] < e.y < full.camera.pixel_edges_y[end]
               for e in full.emitters)
-    for dark in 1:3, quality in (:singlepass, :iterative, :fft), mode in (:registered, :continuous)
+    for dark in 1:3, quality in (:singlepass, :iterative, :fft, :joint), mode in (:registered, :continuous)
         @testset "dark=$dark quality=$quality mode=$mode" begin
             s = BasicSMLD([e for e in full.emitters if e.dataset != dark], full.camera,
                           full.n_frames, 3, Dict{String,Any}())

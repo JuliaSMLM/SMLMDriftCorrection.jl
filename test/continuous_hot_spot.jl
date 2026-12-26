@@ -40,7 +40,7 @@ const DC = SMLMDriftCorrection
             @test maximum(abs.(cc_raw)) < DC._CC_MAX_SHIFT
             @test sqrt(sum(abs2, cc_cap .- truth)) < 0.010
 
-            @testset "$quality" for quality in (:singlepass, :iterative)
+            @testset "$quality" for quality in (:singlepass, :iterative, :joint)
                 (_, info) = driftcorrect(smld; dataset_mode = :continuous, degree = 0,
                                          quality)
                 relative = info.model.inter[2].dm .- info.model.inter[1].dm

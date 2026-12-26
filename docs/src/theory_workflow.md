@@ -125,11 +125,11 @@ An **overlap arbiter** chooses among {refined, cross-correlation, current}. The 
 
 With **two datasets**, only the second is aligned, against the first; the first is held fixed. With **three or more**, every dataset including the reference is aligned against the others. In the small-offset regime, each dataset's refine measures its offset from the mean of the others, which move in the same pass, so a simultaneous update overcounts the relative correction by ``N/(N-1)``. A move within 30 nm of the incumbent is therefore damped by ``(N-1)/N`` to remove that overcount; larger moves into another basin are applied in full. Here ``N`` and the two-versus-three rule count only datasets that have localizations; an empty dataset is skipped. The result is then re-anchored to keep the reference shift at zero, preserving the global frame. This damping applies to the registered CC-primary passes; the cold start, `:fft`, and continuous mode use their own update rules.
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions); the warning leaves the kept shift unchanged. Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning.
+No tier but `:joint` applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions); the warning leaves the kept shift unchanged. Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning.
 
 ## Quality Tiers
 
-The package provides three quality tiers that trade speed for accuracy. All three share the same drift model (Legendre polynomials + inter-shifts); they differ in how the model parameters are estimated.
+The package provides four quality tiers. All share the same drift model (Legendre polynomials + inter-shifts); they differ in how the model parameters are estimated.
 
 !!! tip "Multi-threading"
     Intra-dataset correction is parallelized with `Threads.@threads` (each dataset is independent). Registered inter-dataset alignment is also threaded (each dataset's CC seed and entropy refine run against a precomputed snapshot of corrected coordinates). Continuous CC seeding walks the chunks sequentially; its entropy refine is threaded against chunk 1, then sequential against earlier chunks. Start Julia with multiple threads for best performance:
@@ -168,7 +168,7 @@ The default tier. Performs one pass of entropy-based intra-dataset correction fo
 
 ### Iterative (`:iterative`)
 
-The most accurate tier. Iterates between intra and inter correction until convergence.
+Iterates between intra and inter correction until convergence.
 
 **Procedure:**
 1. Run the full singlepass procedure as initialization (this establishes the CC-seeded inter shifts -- continuous benefits from the CC seed here too)
@@ -177,9 +177,33 @@ The most accurate tier. Iterates between intra and inter correction until conver
    b. Re-run inter-dataset alignment over a corrected snapshot -- registered: one CC-primary pass; continuous: refine the inter shifts in place (the boundary cross-correlation is *not* re-chained every iteration, which would otherwise overwrite the refined shifts and stall convergence)
    c. Check convergence: the maximum change across **both** inter-shift and intra-drift components (the latter sampled at frame start/mid/end) falls below `convergence_tol`. In **both** modes an additional early exit fires when the merged-cloud entropy cost plateaus -- the entropy is nearly flat with respect to the inter shifts there, so a movement-only test could otherwise run to the iteration cap at ~0% gain. The plateau is a relative improvement below 1e-4 of the entropy's drift-dependent part, the averaged neighbor term (between 0 and ``\log(k+1)``); before 0.2.11 the reported entropy carried a sum of a ``\sigma``-only term over the localizations, which dominated it, and a pass's improvement measured against it was nearly always below the plateau threshold, so the loop stopped at the first pass whose relative improvement was under it, usually the second. A pass that raises the entropy ends the loop. In continuous mode it is undone, and the model before it is returned; in registered mode its shifts between datasets stand (the overlap check chose them), and its intra models are kept only if they lower the entropy at those shifts.
    d. Each attempt runs at most `max_iterations` iterations; a run that has not converged is retried from its current model up to 3 times, so `info.iterations` can exceed `max_iterations`.
-3. Track entropy history for diagnostics (`info.history`: the entropy, per localization in nats like `info.entropy`, after the singlepass start and after each kept iteration; empty for `:fft` and `:singlepass`)
+3. Track entropy history for diagnostics (`info.history`: the entropy, per localization in nats like `info.entropy`, after the singlepass start and after each kept iteration; empty for the other tiers)
 
 The iteration resolves the coupling between intra and inter corrections: the optimal polynomial depends on the inter-shifts, and vice versa. For data with significant inter-dataset drift, iterative mode can improve accuracy substantially over singlepass.
+
+### Joint (`:joint`)
+
+Fits the polynomials of all datasets and the shifts between them together. The other tiers fit the drift of each dataset from that dataset alone, then its shift. A dataset with few localizations shows its own drift poorly, because few of its molecules are seen twice in it, while many are seen again in the other datasets. The joint fit uses those too: with ``n`` datasets, a molecule seen once in each says nothing to the separate fits and ties all ``n`` drifts to each other here.
+
+**What is maximized.** With ``\mathbf{x}_i`` the position of localization ``i`` after correction and ``\mathbf{v}_{ij}`` the sum of the variances of ``i`` and ``j`` along each axis ``a``,
+
+```math
+\sum_i \log\Bigl(1 + \sum_{j \neq i} \prod_a \sqrt{\frac{\bar{v}_a}{v_{ij,a}}}\, e^{-(x_{i,a} - x_{j,a})^2 / 2 v_{ij,a}}\Bigr) - \sum_c \log\bigl(1 + c^2 / s^2\bigr).
+```
+
+The 1 is what a localization without a partner has, a false one or a molecule seen once: it pulls at nothing. A usual pair (``\bar{v}``, twice the median variance) counts at most 1 and a more precise one more, because two well-known places meet less often by chance. To every variance the square of 5 nm is added, about how closely a polynomial follows the drift of a stage: without it the fit of sparse data climbs chance peaks.
+
+**The pull on the drift.** The second sum is the logarithm of a Cauchy distribution of the polynomial coefficients ``c``. It holds the noise of a dataset with few localizations near zero and hardly shrinks drift that the data show. Its size ``s`` starts at 3 nm (more along an axis on which localizations are less precise, as ``z``) and is widened where the drift found asks for it: to 3 or 10 times that if this is more likely, and to the median size of the coefficients. In continuous mode the same form with a size of 10 nm ties the end of the drift of each chunk to the start of that of the next.
+
+**Procedure:**
+1. **Link the datasets.** Every pair of datasets is cross-correlated on 50 nm histograms from which what is wider than 400 nm is taken out. A correlation links two datasets if its highest value is at least twice the next highest elsewhere. The clearest pair comes first, then the dataset that correlates most clearly with one of those already linked, or with all of them together. In 3D the shift in ``z`` is then the most common difference in depth of localizations that lie together in ``x`` and ``y``.
+2. **Climb** from there with distances widened by 100, 50, 25, 12 and 0 nm, once with the pull and once without it at first. A dataset takes the drift found without the pull only if that gains clearly: a pull that acts from the first step can hold real drift at zero, and without it sparse data take the drift that chance favors. Each step solves a weighted linear least-squares problem for all coefficients of all datasets, extended by L-BFGS.
+3. **Datasets that share only beads** are not linked by step 1. They are placed by the search described under Dataset Modes, with the drift within them taken off, and the climb is repeated.
+4. The climb is repeated with its partners looked up again until no coefficient moves by 0.03 nm.
+
+A localization has at most 250 partners; where there are more, some are taken, evenly over the data, and count for the others. The same data give the same answer at every number of threads.
+
+**Input.** Join the localizations of each blink over frames first: the fit takes every localization as an independent observation, and those of one blink are not. A fiducial bead is then one localization in a dataset. It is taken to last to the last frame of the dataset and has the mean of the drift over its frames.
 
 ## References
 

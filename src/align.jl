@@ -438,29 +438,44 @@ function _worth(smld::SMLD)
 end
 
 """
-The localizations `keep` of `smld`, whose drift within datasets `intra` has been taken off (`nothing`: there was none), with
-the drift of all their frames taken off instead of that of one: a joined localization has the mean position of its frames and
-the number of the first. How long it lasted it does not say. It is taken to last until the next one at its place (150 nm) that
-is worth a quarter of it or more, or to the last frame recorded in its dataset: right for a bead that stays on, also where
-lost frames cut it in two. Its brightness would mislead: a bead can be as dim as a molecule or far brighter.
+The last frame of each localization of `smld`: its own, but for one worth more than `_SEEN_OVER[2]` usual ones (`worth`), as beads
+whose frames were joined are. A joined localization has the mean position of its frames and the number of the first; how long it lasted
+it does not say. It is taken to last until the next one at its place (150 nm) that is worth a quarter of it or more, or to the last
+frame recorded in its dataset, of which `n_frames` were taken: right for a bead that stays on, also where lost frames cut it in two.
+Its brightness would mislead: a bead can be as dim as a molecule or far brighter.
 """
-function _whole_span(smld::SMLD, keep::Vector{Int}, worth::Vector{Float64}, intra)
-    some = deepcopy(filter_emitters(smld, keep))
-    (intra === nothing || isempty(keep)) && return some
-    (seen, last_seen) = (zeros(Int, length(intra)), zeros(Int, length(intra)))
+function _last_frames(smld::SMLD, worth::Vector{Float64}, n_frames::Vector{Int})
+    last_frames = Int[e.frame for e in smld.emitters]
+    precise = findall(>(_SEEN_OVER[2]), worth)
+    isempty(precise) && return last_frames
+    (seen, last_seen) = (zeros(Int, length(n_frames)), zeros(Int, length(n_frames)))
     for e in smld.emitters
         seen[e.dataset] += 1
         last_seen[e.dataset] = max(last_seen[e.dataset], e.frame)
     end
-    precise = findall(>(_SEEN_OVER[2]), worth)
-    places = isempty(precise) ? nothing : KDTree(reduce(hcat, [Float64(e.x), Float64(e.y)] for e in smld.emitters[precise]))
-    for (e, own) in zip(some.emitters, worth[keep])
+    places = KDTree(reduce(hcat, [Float64(e.x), Float64(e.y)] for e in smld.emitters[precise]))
+    for i in precise
+        e = smld.emitters[i]
+        ending = seen[e.dataset] > 100 ? last_seen[e.dataset] : n_frames[e.dataset]
+        near = precise[inrange(places, [Float64(e.x), Float64(e.y)], 0.15)]
+        next = minimum((smld.emitters[j].frame for j in near if smld.emitters[j].dataset == e.dataset &&
+                        smld.emitters[j].frame > e.frame && worth[j] > worth[i] / 4); init = ending + 1)
+        last_frames[i] = max(e.frame, next - 1)
+    end
+    return last_frames
+end
+
+"""
+The localizations `keep` of `smld`, whose drift within datasets `intra` has been taken off (`nothing`: there was none), with
+the drift of all their frames (`_last_frames`) taken off instead of that of one.
+"""
+function _whole_span(smld::SMLD, keep::Vector{Int}, worth::Vector{Float64}, intra)
+    some = deepcopy(filter_emitters(smld, keep))
+    (intra === nothing || isempty(keep)) && return some
+    last_frames = _last_frames(smld, worth, [_frame_count(drift) for drift in intra])[keep]
+    for (e, last_frame) in zip(some.emitters, last_frames)
         drift = intra[e.dataset]
-        ending = seen[e.dataset] > 100 ? last_seen[e.dataset] : _frame_count(drift)
-        near = places === nothing ? Int[] : precise[inrange(places, [Float64(e.x), Float64(e.y)], 0.15)]
-        next = minimum((smld.emitters[i].frame for i in near if smld.emitters[i].dataset == e.dataset &&
-                        smld.emitters[i].frame > e.frame && worth[i] > own / 4); init = ending + 1)
-        span = unique(round.(Int, range(e.frame, max(e.frame, next - 1); length = 20)))
+        span = unique(round.(Int, range(e.frame, last_frame; length = 20)))
         back = evaluate_drift(drift, e.frame) .- mean(evaluate_drift(drift, frame) for frame in span)
         e.x += back[1]
         e.y += back[2]

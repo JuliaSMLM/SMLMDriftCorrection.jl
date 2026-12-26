@@ -39,7 +39,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + drift corr
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `quality` | `:singlepass` | Quality tier (`:fft`, `:singlepass`, `:iterative`) |
+| `quality` | `:singlepass` | Quality tier (`:fft`, `:singlepass`, `:iterative`, `:joint`) |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie |
 | `dataset_mode` | `:registered` | Multi-dataset handling (`:registered` or `:continuous`) |
 | `chunk_frames` | `0` | Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning) |
@@ -60,7 +60,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 (smld_corrected, info) = driftcorrect(smld; quality=:iterative, degree=3, verbose=1)
 ```
 
-**Quality tier guidance:** `:singlepass` works well for most data. Use `:fft` for fast previews (about 2 to 4 times faster; it corrects shifts between datasets, not the drift within one). Use `:iterative` when maximum accuracy is needed (iterates intra↔inter until convergence).
+**Quality tier guidance:** `:singlepass` works well for most data. Use `:fft` for fast previews (about 2 to 4 times faster; it corrects shifts between datasets, not the drift within one). Use `:iterative` when maximum accuracy is needed (iterates intra↔inter until convergence). Use `:joint` for sparse data: it fits the drift within all datasets and the shifts between them together, and is also faster than `:singlepass`. Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)).
 
 **Dataset mode guidance:** Use `:registered` (default) when datasets are independent acquisitions of the same FOV. Use `:continuous` when data is one long acquisition, in one file or split across files, with `chunk_frames` or `n_chunks` for a long one (at least about 500 localizations per chunk). The two modes run different inter-dataset algorithms; `quality=:fft` ignores `dataset_mode`.
 
@@ -74,10 +74,10 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 | `info.model` | Fitted `LegendrePolynomial` drift model |
 | `info.elapsed_s` | Wall time (seconds) |
 | `info.backend` | Computation backend (`:cpu`) |
-| `info.iterations` | Iterations completed (0 for `:fft`, 1 for `:singlepass`) |
+| `info.iterations` | Iterations completed (0 for `:fft`, 1 for `:singlepass`, repeats of the last climb for `:joint`) |
 | `info.converged` | Whether convergence was achieved |
 | `info.entropy` | Final entropy bound per localization, in nats (lower is sharper for the same localizations and `maxn`; not comparable between data sets); already per localization, not a sum over them |
-| `info.history` | Entropy after the singlepass start and after each kept iteration, each per localization in nats like `info.entropy` (`:iterative` only; empty for `:fft` and `:singlepass`) |
+| `info.history` | Entropy after the singlepass start and after each kept iteration, each per localization in nats like `info.entropy` (`:iterative` only; empty otherwise) |
 | `info.residual_correlation` | Position-frame correlation diagnostic on the corrected data (`intra_summary`, `intra_per_dataset`, `inter`); see `position_frame_correlation` below |
 | `info.slice_error` | Largest shift (μm) of a time slice of the corrected data from all other localizations; over 15 nm and over twice `info.slice_error_chance` (what arises by chance) logs a warning; `NaN` with too few localizations (a dataset or chunk with fewer than 200 logs a warning too) |
 | `info.slices` | Every slice and its shift: `(dataset, frames, n_locs, x, y)` |
@@ -91,9 +91,11 @@ Localizations with a position or uncertainty that is not finite, or an uncertain
 2. **Inter-dataset**: Align datasets using constant shifts. Registered mode uses a cross-correlation seed, entropy refinement, and an overlap arbiter. With two datasets only the second is aligned, against the first. With three or more, every dataset including the reference is aligned against the others; a move within 30 nm of the current shift is damped by (N-1)/N (N = number of datasets) to remove the overcount from updating all datasets at once. Larger moves into another basin are applied in full. Datasets are counted only if they have localizations; an empty dataset is skipped. Continuous mode aligns consecutive-chunk boundaries by cross-correlation, with endpoint-chaining as a per-boundary fallback.
 3. **Iterative** (`:iterative` only): Repeat intra↔inter until the inter+intra parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
 
+`:joint` replaces these steps by one fit of all polynomials and shifts together (see [Theory and Workflow](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/theory_workflow/)).
+
 Datasets are aligned on their shared molecules, or on a few fiducial beads (three or more) where no molecule of one dataset returns in another. Beads are found also after the localizations of each blink were joined over frames ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)), if they stay on to the end of each dataset; one that goes dark early puts the shift off by up to half the drift within the dataset. A warning names datasets whose shift chance alone explains.
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/theory_workflow/) for the alignment rules.
+No tier but `:joint` applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/theory_workflow/) for the alignment rules.
 
 The Legendre polynomial basis provides better optimization conditioning than standard polynomials because the basis functions are orthogonal over the normalized time domain [-1, 1].
 

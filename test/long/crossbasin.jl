@@ -44,7 +44,7 @@ end
 # occupancy too (seed 2 left 4.2 um in 0.2.9; seeds 2 and 3 without occupancy in
 # the arbiter).
 @testset "cross-basin overlap decision, registered tiers" begin
-    for seed in (2, 3), q in (:singlepass, :iterative)
+    for seed in (2, 3), q in (:singlepass, :iterative, :joint)
         smld = xbasin_smld(seed)
         kw = q == :iterative ? (; max_iterations = 4) : (;)
         (_, info) = DC.driftcorrect(smld; quality = q, degree = 0, kw...)
