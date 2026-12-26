@@ -40,6 +40,19 @@ end
     @test all(isapprox(a.dm, b.dm; atol = 1e-4) for (a, b) in zip(info.model.inter, again.model.inter))
 end
 
+@testset "Datasets are linked the same way every time" begin
+    # all links are found in parallel; 20 datasets of 300 localizations at fixed places, every molecule in each of them
+    scattered(n) = 1 .+ 10.8 .* (mod(43758.5453 * sin(12.9898n), 1), mod(24634.6345 * sin(78.233n), 1))
+    offset(d) = 0.4 .* (sin(3.0d), cos(5.0d))
+    at = [scattered(n) .+ offset(d) for d in 1:20 for n in 1:300]
+    dataset = repeat(1:20; inner = 300)
+    for _ in 1:20
+        (shifts, group) = DC._link_datasets(at, dataset, 20)
+        @test length(unique(group)) == 1
+        @test maximum(d -> hypot((shifts[d, :] .- shifts[1, :] .- collect(offset(d) .- offset(1)))...), 1:20) < 0.030
+    end
+end
+
 @testset "Ten datasets of about 200 localizations" begin
     # a fit of every dataset by itself first leaves 10 to 23 nm here
     for seed in 1:4

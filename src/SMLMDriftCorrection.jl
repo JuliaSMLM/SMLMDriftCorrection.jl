@@ -8,7 +8,7 @@ aligned to each other by cross-correlation refined with entropy; `quality = :joi
 """
 module SMLMDriftCorrection
 
-using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d, irfft, rfft
+using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d, plan_irfft, rfft
 using LinearAlgebra: LinearAlgebra, Diagonal, I, Symmetric, cholesky!, dot, norm, tr
 using NearestNeighbors: NearestNeighbors, KDTree, inrange, knn, nn
 using Optim: Optim, BFGS, optimize

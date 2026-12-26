@@ -115,14 +115,15 @@ function _near(b::_Blinks{D}, at::Vector{NTuple{D,Float64}}, wide::Float64, most
     end
     ball = (D == 2 ? π : 4π / 3) / 3^D                      # part of the neighboring cells that is in reach
     here(p) = sum(length(get(cells, cell(p) .+ Tuple(by), ())) for by in beside)
-    stands = ones(length(at))
+    expected = zeros(length(at))
     Threads.@threads for i in eachindex(at)
-        stands[i] = max(1.0, ball * here(at[i]) / most)
+        expected[i] = ball * here(at[i])
     end
+    stands = max.(1.0, expected ./ most)
     taken = Dict(key => filter(j -> mod(j * _GOLDEN, 1) * stands[j] < 1, list) for (key, list) in cells)
     parts = collect(Iterators.partition(eachindex(at), cld(length(at), n_parts)))
     found = _in_tasks(parts) do part
-        (starts, list) = (sizehint!(Int[], length(part) + 1), Int32[])
+        (starts, list) = (sizehint!(Int[], length(part) + 1), sizehint!(Int32[], ceil(Int, 1.2 * sum(i -> min(expected[i], most), part))))
         for i in part
             push!(starts, length(list) + 1)
             for by in beside, j in get(taken, cell(at[i]) .+ Tuple(by), ())
@@ -295,7 +296,7 @@ The size of the pull along each axis that the coefficients `θ` ask for: half of
 most datasets have widens the pull; that of a few does not, nor does noise as long as the pull starts at its least size.
 """
 _pull(θ::Array{Float64,3}, here::Vector{Int}, ::Val{D}) where {D} =
-    ntuple(a -> size(θ, 1) == 1 ? _PULL : max(_PULL, median(abs, view(θ, 2:size(θ, 1), here, a))), Val(D))
+    ntuple(a -> size(θ, 1) == 1 ? _PULL : max(_PULL, median(vec(abs.(θ[2:end, here, a])))), Val(D))
 
 """
     _with_wide_pull(b, θ, free, pull, here) -> (θ, pull)
@@ -340,6 +341,12 @@ const _CLEAR = 2.0
 
 const _LINK_BIN, _LINK_MARGIN, _LINK_APART = 0.05, 2.0, 8     # μm, μm, bins
 
+"Most bins of the images of all datasets together: 0.8 GB with their transforms."
+const _LINK_BINS = 2^26
+
+"Fewest bins along an axis of a field that is larger: 12.8 μm."
+const _LINK_LEAST = 256
+
 """
     _link_datasets(at, dataset, N) -> (shifts, group)
 
@@ -348,8 +355,8 @@ cross-correlation links are in different groups, each of which stays where it wa
 
 Histograms of 50 nm are correlated, with what is wider than 400 nm taken out, as the outline of a cell is. A place counts once in the
 dataset that is moved, and by the logarithm of its count in the image it is laid on: a few bright spots do not outvote many places.
-The clearest pair comes first; then, one after another, the dataset that correlates most clearly with one of those already linked or
-with all of them together. Datasets that share molecules only with their neighbors in time need the first, datasets with few
+The clearest pair comes first; then the dataset that correlates most clearly with one of those already linked or with all of them
+together, or every one that is twice as clear as it has to be. Datasets that share molecules only with their neighbors in time need the first, datasets with few
 localizations the second. When none left is clear, the rest begins a group of its own; groups that are clear against each other are joined in the end.
 """
 function _link_datasets(at::Vector{NTuple{D,Float64}}, dataset::Vector{Int}, N::Int) where {D}
@@ -357,18 +364,21 @@ function _link_datasets(at::Vector{NTuple{D,Float64}}, dataset::Vector{Int}, N::
     here = sort!(unique(dataset))
     length(here) > 1 || return shifts, group
     (low, high) = (ntuple(a -> minimum(p[a] for p in at), 2), ntuple(a -> maximum(p[a] for p in at), 2))
-    dims = ntuple(a -> nextprod((2, 3, 5), ceil(Int, (high[a] - low[a] + _LINK_MARGIN) / _LINK_BIN) + 1), 2)
+    most = max(_LINK_LEAST, isqrt(_LINK_BINS ÷ length(here)))
+    dims = ntuple(a -> nextprod((2, 3, 5), min(most, ceil(Int, (high[a] - low[a] + _LINK_MARGIN) / _LINK_BIN) + 1)), 2)
     images = Dict(d => zeros(Float32, dims) for d in here)
-    for (p, d) in zip(at, dataset)
-        images[d][floor(Int, (p[1] - low[1]) / _LINK_BIN)+1, floor(Int, (p[2] - low[2]) / _LINK_BIN)+1] += 1
+    for (p, d) in zip(at, dataset)                          # a larger field is wound around the image, which leaves the shift where it is
+        bin = ntuple(a -> mod(floor(Int, (p[a] - low[a]) / _LINK_BIN), dims[a]) + 1, 2)
+        images[d][bin...] += 1
     end
     band = _link_band(dims)
     places(image) = rfft(Float32.(image .> 0))
     counts(image) = band .* rfft(log1p.(image ./ max(mean(image), eps(Float32))))
     (seen, seen_on) = (Dict(d => places(images[d]) for d in here), Dict(d => counts(images[d]) for d in here))
+    back = plan_irfft(seen[here[1]], dims[1])               # one plan for all: making one waits for the others, with every image held meanwhile
     link = Dict{Tuple{Int,Int},Tuple{Float64,NTuple{2,Float64}}}()
     pairs = [(k, l) for k in here for l in here if k < l]
-    found = _in_tasks(((k, l),) -> _clear_shift(seen_on[k], seen[l], dims), pairs)
+    found = _in_tasks(((k, l),) -> _clear_shift(seen_on[k], seen[l], back), pairs)
     for ((k, l), (clear, by)) in zip(pairs, found)
         (link[k, l], link[l, k]) = ((clear, by), (clear, .-by))
     end
@@ -384,22 +394,25 @@ function _link_datasets(at::Vector{NTuple{D,Float64}}, dataset::Vector{Int}, N::
             best = _in_tasks(left) do l
                 k = argmax(k -> first(link[k, l]), members)
                 (clear, by) = link[k, l]
-                together = _clear_shift(on_all, seen[l], dims)
+                together = _clear_shift(on_all, seen[l], back)
                 first(together) > clear ? together : (clear, (shifts[k, 1] + by[1], shifts[k, 2] + by[2]))
             end
-            n = argmax(first.(best))
-            first(best[n]) < _CLEAR && break
-            new = left[n]
-            shifts[new, 1:2] .= last(best[n])
-            group[new] = start
-            sums[start] .+= moved(images[new], shifts[new, 1:2])
-            push!(members, new)
-            deleteat!(left, n)
+            times = first.(best)
+            maximum(times) < _CLEAR && break
+            sure = maximum(times) < 2 * _CLEAR ? [argmax(times)] : findall(>=(2 * _CLEAR), times)
+            for n in sure
+                new = left[n]
+                shifts[new, 1:2] .= last(best[n])
+                group[new] = start
+                sums[start] .+= moved(images[new], shifts[new, 1:2])
+                push!(members, new)
+            end
+            deleteat!(left, sure)
         end
     end
     while true                                              # groups against each other
         many = [g for g in keys(sums) if count(==(g), group) > 1] |> sort!
-        tries = [(_clear_shift(counts(sums[k]), places(sums[l]), dims), k, l) for k in many for l in many if k < l]
+        tries = [(_clear_shift(counts(sums[k]), places(sums[l]), back), k, l) for k in many for l in many if k < l]
         isempty(tries) && break
         ((clear, by), k, l) = argmax(try_ -> first(first(try_)), tries)
         clear < _CLEAR && break
@@ -420,9 +433,10 @@ function _link_band(dims::NTuple{2,Int})
     return Float32[(f = abs2((i - 1) / dims[1]) + abs2(min(j - 1, dims[2] - j + 1) / dims[2]); blur(f, 0.6) - blur(f, 8.0)) for i in 1:dims[1]÷2+1, j in 1:dims[2]]
 end
 
-"How many times higher the highest peak of the correlation is than any other, and the shift (μm) of the image `Q` from the image `P`, both transformed."
-function _clear_shift(P::Matrix{ComplexF32}, Q::Matrix{ComplexF32}, dims::NTuple{2,Int})
-    C = irfft(conj.(P) .* Q, dims[1])
+"How many times higher the highest peak of the correlation is than any other, and the shift (μm) of the image `Q` from the image `P`, both transformed; `back` is the plan of the transform back."
+function _clear_shift(P::Matrix{ComplexF32}, Q::Matrix{ComplexF32}, back)
+    C = back * (conj.(P) .* Q)
+    dims = size(C)
     peak = Tuple(argmax(C))
     around(i, a) = (away = abs(i - peak[a]); min(away, dims[a] - away) <= _LINK_APART)
     next = maximum(C[i, j] for j in axes(C, 2) for i in axes(C, 1) if !(around(i, 1) && around(j, 2)); init = -Inf32)
