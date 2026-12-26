@@ -38,8 +38,8 @@ function calculate_n_locs_required(n_frames::Int;
     n_pairs = 2 * (degree + 1) * (σ_loc / σ_target)^2 * safety_factor
 
     # Temporal scaling: ~3 blinks/emitter spread over n_frames
-    # Pairs form within a ~1000-frame window
-    λ_window = 3.0 * (n_frames_target / n_frames)
+    # Pairs form within a ~1000-frame window; a shorter movie holds the 3 blinks, not more
+    λ_window = 3.0 * min(1.0, n_frames_target / n_frames)
 
     # Pairs per emitter (Poisson pairing)
     pairs_per_emitter = max(λ_window^2 / 2, 0.01)  # guard against very small

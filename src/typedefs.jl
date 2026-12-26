@@ -157,7 +157,7 @@ Supports warm start via `info.model`.
   - `inter`: `(corr_x, corr_y, corr_z)` — cross-dataset alignment quality
   Low values (~0.01) indicate drift is well-corrected; high values indicate residual drift.
 - `slice_error::Float64`: Largest shift (μm, in x and y) of a time slice of the corrected data from all other localizations. A slice holds at least 200 localizations of one dataset or chunk, consecutive in time; partners are looked for within 1 μm along x and y. A shift over 15 nm and over twice `slice_error_chance` logs a warning. `NaN` where the data hold too few localizations to judge. A dataset or chunk with fewer than 200 localizations is not checked, and a warning says so
-- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the size of the smallest slice spread evenly over all the data
+- `slice_error_chance::Float64`: The shift (μm) that arises by chance, from groups of the size of the smallest slice spread evenly over all the data. `NaN` with `slice_error` known: these groups found no partners, and the warning goes by the 15 nm alone
 - `slices::Vector{TimeSlice}`: The slices, each `(dataset, frames, n_locs, x, y)` with its shift `x`, `y` in μm
 
 # Usage

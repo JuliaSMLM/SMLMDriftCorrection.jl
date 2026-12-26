@@ -25,6 +25,42 @@ function filter_emitters(smld::SMLD, keep::Integer)
     return(filter_emitters(smld, [keep]))
 end
 
+"Whether localization `e` has finite uncertainties above zero."
+_known(e, is_3d::Bool) = hasproperty(e, :σ_x) && 0 < e.σ_x < Inf && 0 < e.σ_y < Inf && (!is_3d || 0 < e.σ_z < Inf)
+
+"""
+    _usable(smld; uncertainties = true, name = "") -> BitVector
+
+Which localizations a fit can use: those with a finite position and finite uncertainties above
+zero. A fitter writes `Inf` for a fit that failed (GaussMLE does). One such localization makes the
+entropy `NaN` at every drift, and the fit then left the drift in the data with
+`converged = true`. A warning, begun with `name`, counts the localizations a fit leaves out.
+
+Where no localization has such uncertainties, a fit that can do without them
+(`uncertainties = false`) uses all finite positions; any other throws an `ArgumentError`.
+"""
+function _usable(smld::SMLD; uncertainties::Bool = true, name::String = "")
+    emitters = smld.emitters
+    isempty(emitters) && return trues(0)
+    is_3d = nDims(smld) == 3
+    placed(e) = isfinite(e.x) && isfinite(e.y) && (!is_3d || isfinite(e.z))
+    usable = BitVector(placed(e) && _known(e, is_3d) for e in emitters)
+    any(usable) || uncertainties || (usable = BitVector(placed(e) for e in emitters))
+    any(usable) || throw(ArgumentError("$(name)none of the $(length(emitters)) localizations has a finite position " *
+        (uncertainties ? "and finite uncertainties above 0, which the entropy needs" : "")))
+    left_out = count(!, usable)
+    if left_out > 0
+        i = findfirst(!, usable)
+        @warn("SMLMDriftCorrection: $(name)$left_out of $(length(emitters)) localizations are left out of the fit: their position " *
+              "or uncertainty is not finite, or the uncertainty is not above 0, as after a failed localization fit (the first: " *
+              "number $i, dataset $(emitters[i].dataset), frame $(emitters[i].frame)). The correction found is applied to them too")
+    end
+    return usable
+end
+
+"`smld` with the localizations `usable` marks: `smld` itself where that is all of them."
+_only(smld::SMLD, usable::BitVector) = all(usable) ? smld : filter_emitters(smld, usable)
+
 """
 Determines if the data is 2D or 3D by dispatching on the emitter type parameter.
 Falls back to `hasfield` check for external emitter types (e.g. GaussMLE.Emitter2DFitSigma).

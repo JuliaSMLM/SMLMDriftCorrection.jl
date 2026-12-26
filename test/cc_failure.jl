@@ -311,7 +311,7 @@ end
     ems = [Emitter2DFit{Float64}(i == 0 ? 0.5 : 1.0 + i, 1.0 + 0.002randn(rng), 1000.0, 10.0, 0.01, 0.01, 0.0, 0.0;
                                  σ_xy = 0.0, frame = f, dataset = 1) for i in 0:9 for f in [1:5:96; 100]]
     s = BasicSMLD(ems, IdealCamera(1:40, 1:40, 0.1), 100, 1, Dict{String,Any}())
-    kw = (; auto_roi = true, σ_loc = 0.010, σ_target = 0.001, roi_safety_factor = 2.36, maxn = 3)
+    kw = (; auto_roi = true, σ_loc = 0.010, σ_target = 0.001, roi_safety_factor = 0.0236, maxn = 3)
     (_, i1) = driftcorrect(s; degree = 1, kw...)
     (_, i3) = driftcorrect(s; degree = 3, kw...)
     (_, iw) = driftcorrect(s; degree = 1, warm_start = DC.LegendrePolynomial(s; degree = 3), kw...)
@@ -319,11 +319,10 @@ end
     @test iw.roi_indices == i3.roi_indices
 end
 
-@testset "A refused camera field throws without an error record" begin
-    other = cc_fixture(points, [(0.0, 0.0)]; camera = IdealCamera(1:13, 1:12, 0.1))
+@testset "A refused input throws without an error record" begin
     @test_logs min_level = Logging.Error begin
-        cause = failure_root(() -> align_smld([smlds[1], other]; method = :entropy, maxn = 3))
-        @test cause isa ErrorException && occursin("Images must have the same size", cause.msg)
+        cause = failure_root(() -> DC.findshift(smlds[1], filter_emitters(smlds[1], Int[])))
+        @test cause isa ErrorException && occursin("no emitters", cause.msg)
     end
 end
 

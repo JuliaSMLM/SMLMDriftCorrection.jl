@@ -172,11 +172,11 @@ candidates, and a localization that is an inlier under all of them or under none
 same to each score, so `need` is the set where the flags disagree (`_disagreeing`) and the
 cost scales with the disagreement, not with the dataset. Without `need`, all of them.
 """
-function _occupancy_weights(sd::SMLD, need::BitVector = trues(length(sd.emitters)))
+function _occupancy_weights(sd::SMLD, need::BitVector = trues(length(sd.emitters)); sep::Float64 = _OCC_SEP)
     w = zeros(length(need))
     queries = findall(need)
     isempty(queries) && return w
-    w[queries] .= 1.0 ./ _count_within(_PopKDTree(sd), _OCC_SEP, queries)
+    w[queries] .= 1.0 ./ _count_within(_PopKDTree(sd), sep, queries)
     return w
 end
 
