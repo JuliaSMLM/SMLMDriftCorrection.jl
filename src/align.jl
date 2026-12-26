@@ -300,6 +300,7 @@ function _shared_sites(ref::SMLD, sd::SMLD, w_ref::Vector{Float64}, n_dims::Int)
     for seen in _SEEN_OVER
         in_ref, in_sd = (seen == 0 ? eachindex(w) : findall(<(1 / seen), w) for w in (w_ref, w_sd))
         (isempty(in_ref) || isempty(in_sd)) && break
+        !isempty(sites) && length(in_ref) == length(last(sites).ref.emitters) && length(in_sd) == length(last(sites).w) && continue    # the same ones
         (ref_seen, sd_seen) = seen == 0 ? (ref, sd) : (filter_emitters(ref, in_ref), filter_emitters(sd, in_sd))
         expected = sum(w_ref[in_ref]) * sum(w_sd[in_sd]) * cell / field
         push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * field / cell))
@@ -322,14 +323,17 @@ spread evenly and the one found 200 nm beside `shift` (median of four sides): in
 probability of `k` sites or more where `m` are expected is at most `exp(-(k log(k / m) - k + m))` (Chernoff, Poisson).
 """
 function _chance(sites::Vector{_Sites}, shift::Vector{Float64})
-    n_dims = length(shift)
-    on(s, moved) = _occupancy(s.w, _overlap_inliers(s.sd, moved, s.tree, _CC_VERIFY_RADIUS, n_dims))
-    beside = [shift .+ 0.2 .* (axis .== 1:n_dims) .* side for axis in 1:2 for side in (-1, 1)]
-    return findmin(sites) do s
-        k = on(s, shift)
-        m = k == 0 ? 0.0 : max(s.expected, median(on(s, moved) for moved in beside))
-        log(s.places) - (k > m ? k * log(k / m) - k + m : 0.0)
+    beside = [shift .+ 0.2 .* (axis .== eachindex(shift)) .* side for axis in 1:2 for side in (-1, 1)]
+    chance(s, k, m) = log(s.places) - (k > m ? k * log(k / m) - k + m : 0.0)
+    (least, entry) = (Inf, 1)
+    for (j, s) in enumerate(sites)
+        k = _matched(s, shift)
+        chance(s, k, s.expected) < least || continue        # more expected beside the shift can only raise it
+        step = max(1, length(s.w) ÷ 10_000)                 # about 10,000 localizations are enough for this number
+        value = chance(s, k, max(s.expected, median(_matched(s, moved; step) for moved in beside)))
+        value < least && ((least, entry) = (value, j))
     end
+    return (least, entry)
 end
 
 """
@@ -350,20 +354,31 @@ function _align_seed(ref, sd, sites, histbinsize; limit::Real = Inf)
     near = [shift for shift in found if maximum(abs, shift) <= limit]
     isempty(near) && push!(near, zero(first(found)))
     (_, k, shift) = best(near)
-    shift = argmin(other -> _apart(sites[k], other), [other for other in near if norm(other - shift) <= 2 * _CC_VERIFY_RADIUS])
+    close = [other for other in near if norm(other - shift) <= 2 * _CC_VERIFY_RADIUS]
+    length(close) > 1 && (shift = argmin(other -> _apart(sites[k], other), close))
     (chance, k) = _chance(sites, shift)
     far = best(setdiff(found, near))
     return (; shift, chance, k, far = far === nothing ? nothing : (last(far), first(far)))
 end
 
-"Distance (μm) of the localizations of an entry of `_shared_sites` from the nearest of the reference after `shift`, each counted up to `_CC_VERIFY_RADIUS`, summed over sites."
-function _apart(s::_Sites, shift::Vector{Float64})
-    n_dims = length(shift)
-    return sum(zip(s.sd.emitters, s.w)) do (e, w)
-        at = n_dims == 3 ? [e.x - shift[1], e.y - shift[2], e.z - shift[3]] : [e.x - shift[1], e.y - shift[2]]
-        w * min(nn(s.tree, at)[2], _CC_VERIFY_RADIUS)
+"Sum over the localizations of an entry of `_shared_sites` of their weight times `f` of the distance (μm) from the nearest of the reference after `shift`; from every `step`-th one."
+function _over_sites(f, s::_Sites, shift::Vector{Float64}; step::Int = 1)
+    total, at = 0.0, similar(shift)
+    for i in 1:step:length(s.w)
+        e = s.sd.emitters[i]
+        at[1] = e.x - shift[1]
+        at[2] = e.y - shift[2]
+        length(at) == 3 && (at[3] = e.z - shift[3])
+        total += s.w[i] * f(nn(s.tree, at)[2])
     end
+    return step * total
 end
+
+"Sites on the reference after `shift`."
+_matched(s::_Sites, shift::Vector{Float64}; step::Int = 1) = _over_sites(d -> d < _CC_VERIFY_RADIUS ? 1.0 : 0.0, s, shift; step)
+
+"Distance of the sites from the reference after `shift`, each counted up to `_CC_VERIFY_RADIUS`, summed."
+_apart(s::_Sites, shift::Vector{Float64}) = _over_sites(d -> min(d, _CC_VERIFY_RADIUS), s, shift)
 
 "Warn where chance explains the sites that the shift found for `smlds[i]` brings onto the reference (`_chance`)."
 function _warn_doubt(i::Int, shift::Vector{Float64}, chance::Float64)
