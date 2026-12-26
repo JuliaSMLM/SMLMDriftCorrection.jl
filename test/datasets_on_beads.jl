@@ -51,3 +51,17 @@ end
         @test corrected(datasets(4; beads = 0, own = 300); quality)[2] == 1
     end
 end
+
+@testset "The warning names every dataset in doubt, each time" begin
+    # The threads each write the answer for one dataset; of the writes to a BitVector some were lost. Small datasets end
+    # together, so with 4 threads that showed in about one of 100 calls
+    Random.seed!(1)
+    emitters = [Emitter2DFit{Float64}(1 + 10.8 * rand(), 1 + 10.8 * rand(), 1000.0, 0.0, 0.01, 0.01, 0.0, 0.0; σ_xy = 0.0, dataset = d) for d in 1:12 for _ in 1:30]
+    smld = BasicSMLD(emitters, CAMERA, 500, 12, Dict{String,Any}())
+    function names_all()
+        logger = Test.TestLogger(; min_level = Logging.Warn)
+        with_logger(() -> SMLMDriftCorrection._warn_apart(smld, fill(false, 12)), logger)
+        return length(logger.logs) == 1 && occursin("12 of 12 datasets (the first: dataset 1)", string(logger.logs[1].message))
+    end
+    @test count(names_all() for _ in 1:3000) == 3000
+end
