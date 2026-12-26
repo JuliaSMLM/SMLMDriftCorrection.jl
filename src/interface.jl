@@ -272,7 +272,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, quality)
-    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned)
+    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned, dataset_mode == :registered ? driftmodel.intra : nothing)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -420,7 +420,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, :iterative)
-    dataset_mode == :registered && _warn_apart(smld_judged, warned)
+    dataset_mode == :registered && _warn_apart(smld_judged, warned, model.intra)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -1358,7 +1358,7 @@ function _cc_primary_inter!(model::LegendrePolynomial, smld::SMLD, maxn::Int;
                 else
                     _accept_if_better_overlap!(model.inter[d].dm, cc, sd, tree1, n_dims)
                 end
-                model.inter[d].dm .= _shift_on_sites(ds1, sd, tree1, Float64.(model.inter[d].dm), maxn)
+                model.inter[d].dm .= _shift_on_sites(ds1, sd, tree1, Float64.(model.inter[d].dm), maxn; model.intra)
             end
         end
     end
@@ -1405,7 +1405,7 @@ function _cc_primary_inter!(model::LegendrePolynomial, smld::SMLD, maxn::Int;
             best = _arbitrate(refined, in_ref, cc_v, in_cc, inc, in_inc;
                               score = f -> _occupancy(w, f), w = w,
                               cost = _arbiter_cost(model, smld, snap, d, others, maxn))
-            best = _shift_on_sites(ref, sd, tree, Float64.(best), maxn; also = [Float64.(inc)])
+            best = _shift_on_sites(ref, sd, tree, Float64.(best), maxn; also = [Float64.(inc)], model.intra)
             step = best .- inc
             model.inter[d].dm .= sqrt(sum(abs2, step)) < _CC_VERIFY_RADIUS ? inc .+ damp .* step : best
         end
