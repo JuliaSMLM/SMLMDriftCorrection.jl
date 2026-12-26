@@ -488,7 +488,7 @@ function _warn_apart(smld::SMLD, warned::Vector{Bool})
     n_dims = nDims(smld)
     here = sort!(unique(e.dataset for e in smld.emitters))
     length(here) < 2 && return
-    doubt = falses(length(here))
+    doubt = fill(false, length(here))        # not a BitVector: the threads write its elements
     Threads.@threads for i in eachindex(here)
         warned[here[i]] && continue
         sd = filter_by_dataset(smld, here[i])
