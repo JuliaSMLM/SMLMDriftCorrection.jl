@@ -74,6 +74,22 @@ end
     end
 end
 
+@testset "A dataset stays where shared beads show it, though all the others together show it less surely" begin
+    # 5 shared beads and 30 bright spots of each dataset's own, at fixed places. On one dataset the place is beyond doubt; on
+    # three together it is not, their own spots add up, and datasets were moved away again, by micrometers
+    scattered(n) = 1 .+ 10.8 .* (mod(43758.5453 * sin(12.9898n), 1), mod(24634.6345 * sin(78.233n), 1))
+    localization(p, σ, dataset) = Emitter2DFit{Float64}(p..., 1.0, 0.0, σ, σ, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset)
+    dataset(d) = vcat([localization(scattered(n), 0.001, d) for n in 1:5], [localization(scattered(1000d + n), 0.001, d) for n in 1:30],
+                      [localization(scattered(10_000d + n), 0.01, d) for n in 1:200])
+    smld(ds...) = BasicSMLD(reduce(vcat, dataset.(ds)), CAMERA, 1, 4, Dict{String,Any}())
+    (one, others, sd) = (smld(1), smld(1, 2, 3), smld(4))
+    sure(ref) = first(DC._chance(DC._precise_sites(ref, sd, 2), zeros(2)))
+    @test sure(one) < DC._SURE < sure(others) < DC._DOUBT
+    (tree, elsewhere) = (DC._coord_tree(others, 2), [0.7, -0.4])
+    @test hypot(DC._shift_on_sites(others, sd, tree, elsewhere, 0; also = [zeros(2)])...) < 0.001
+    @test DC._shift_on_sites(others, sd, tree, elsewhere, 0) == elsewhere          # to move there takes more
+end
+
 @testset "Joined blinks: a warning where nothing is shared, none where molecules return" begin
     for quality in (:singlepass, :fft)
         @test corrected(datasets(4; own = 300, spots = 5); quality)[2] == 1        # bright spots of each dataset's own are no evidence
@@ -102,15 +118,37 @@ end
     @test shift_and_warnings(; beads = 0, spots = 5)[2] == 1
 end
 
+@testset "Bright spots of each channel's own that lie close together are not taken for shared beads, $method" for method in (:entropy, :fft)
+    # 30 aggregates within 2 μm in each channel, nothing shared: they meet far more often than spots spread over the field
+    for seed in 1:4
+        Random.seed!(seed)
+        region = (4 + 5 * rand(), 4 + 5 * rand())
+        spot() = (r = 2 * sqrt(rand()); φ = 2π * rand(); region .+ (r * cos(φ), r * sin(φ)))
+        channels = [BasicSMLD(image([spot() for _ in 1:30], [place() for _ in 1:300]; offset = o), CAMERA, 500, 1, Dict{String,Any}()) for o in ((0.0, 0.0), (0.11, -0.08))]
+        logger = Test.TestLogger(; min_level = Logging.Warn)
+        with_logger(() -> align_smld(channels; method), logger)
+        @test length(logger.logs) == 1
+    end
+end
+
 @testset "A joined bead is corrected for the drift of all its frames" begin
-    e = Emitter2DFit{Float64}(5.0, 5.0, 1.0, 0.0, 0.001, 0.001, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)
-    smld = BasicSMLD([e], CAMERA, 101, 1, Dict{String,Any}())
-    model = DC.LegendrePolynomial(smld; degree = 1)
-    model.intra[1].dm[1].coefficients[1] = 0.05                    # from -50 to 50 nm
-    at(worth) = only(DC._whole_span(smld, [1], [worth], model.intra).emitters).x
-    @test at(1.0) ≈ 5.0
-    @test at(1000.0) ≈ 5.0 - 0.05 atol = 1e-6                      # on in every frame: the mean drift is zero, that of frame 1 was added
-    @test 5.0 - 0.05 < at(50.0) < 5.0
-    @test DC._whole_span(smld, [1], [1000.0], nothing).emitters[1].x == 5.0
-    @test e.x == 5.0
+    localization(x, frame, σ) = Emitter2DFit{Float64}(x, 5.0, 1.0, 0.0, σ, σ, 1.0, 0.0; σ_xy = 0.0, frame, dataset = 1)
+    first_of(emitters, worth) = (smld = BasicSMLD(emitters, CAMERA, 101, 1, Dict{String,Any}());
+        model = DC.LegendrePolynomial(smld; degree = 1);
+        model.intra[1].dm[1].coefficients[1] = 0.05;                # from -50 nm at frame 1 to 50 nm at frame 101
+        only(DC._whole_span(smld, [1], worth, model.intra).emitters).x)
+    bead = localization(5.0, 1, 0.001)
+    # on in every frame: the mean drift is zero, that of frame 1 was taken off; its brightness does not matter
+    @test first_of([bead], [1000.0]) ≈ 5.0 - 0.05 atol = 1e-6
+    @test first_of([bead], [20.0]) ≈ 5.0 - 0.05 atol = 1e-6
+    # cut in two at frame 51: the first part has the mean drift of frames 1 to 50; a scrap at frame 11, or another bead, does not cut it
+    again, scrap, other = localization(5.02, 51, 0.001), localization(5.0, 11, 0.004), localization(6.0, 31, 0.001)
+    @test first_of([bead, again], [1000.0, 1000.0]) ≈ 5.0 - 0.0245 atol = 5e-4
+    @test first_of([bead, scrap, other, again], [1000.0, 60.0, 1000.0, 1000.0]) ≈ 5.0 - 0.0245 atol = 5e-4
+    # a dataset that stopped at frame 61
+    molecules = [localization(7.0 + 0.01k, 1 + k % 61, 0.01) for k in 1:200]
+    @test first_of(vcat(bead, molecules), vcat(1000.0, ones(200))) ≈ 5.0 - 0.03 atol = 5e-4
+    unmoved = BasicSMLD([bead], CAMERA, 101, 1, Dict{String,Any}())
+    @test DC._whole_span(unmoved, [1], [1000.0], nothing).emitters[1].x == 5.0
+    @test bead.x == 5.0
 end

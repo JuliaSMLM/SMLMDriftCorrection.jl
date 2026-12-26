@@ -287,6 +287,7 @@ struct _Sites{S<:SMLD,T}
     w::Vector{Float64}          # their weights: a site sums to about 1
     expected::Float64           # sites of `sd` on one of the reference by chance, were all spread evenly
     places::Float64             # shifts that differ, over the field
+    precise::Bool               # few precise localizations (`_precise_sites`): chance is counted from their pairs
 end
 
 "Sites of `ref` and `sd` for `_chance`, one entry for each of `_SEEN_OVER` that both have; `w_ref` from `_site_weights(ref)`."
@@ -300,7 +301,7 @@ function _shared_sites(ref::SMLD, sd::SMLD, w_ref::Vector{Float64}, n_dims::Int)
         !isempty(sites) && length(in_ref) == length(last(sites).ref.emitters) && length(in_sd) == length(last(sites).w) && continue    # the same ones
         (ref_seen, sd_seen) = seen == 0 ? (ref, sd) : (filter_emitters(ref, in_ref), filter_emitters(sd, in_sd))
         expected = sum(w_ref[in_ref]) * sum(w_sd[in_sd]) / cells
-        push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * cells))
+        push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * cells, false))
     end
     return sites
 end
@@ -345,8 +346,27 @@ _log_shifts(places, k, m) = log(places) - (k > m ? k * log(k / m) - k + m : 0.0)
 
 "Sites on the reference 200 nm beside `shift`, median of four sides, from about 10,000 localizations."
 function _beside(s::_Sites, shift::Vector{Float64})
+    s.precise && return _pairs_beside(s, shift)
     step = max(1, length(s.w) ÷ 10_000)
     return median(_matched(s, shift .+ 0.2 .* (axis .== eachindex(shift)) .* side; step) for axis in 1:2 for side in (-1, 1))
+end
+
+"""
+Pairs of sites that chance brings within `_CC_VERIFY_RADIUS` at `shift`, from the pairs found up to 0.25, 0.5 and 1 μm beside
+it, the largest of the three. For few sites: at four places beside the shift there would mostly be none, while bright spots
+that lie in groups, as aggregates in one cell do, meet far more often than spots spread over the field. `n` pairs count as
+`n - √n`: one or two are no group, and would hide three shared beads.
+"""
+function _pairs_beside(s::_Sites, shift::Vector{Float64})
+    r = _CC_VERIFY_RADIUS
+    within = (0.25, 0.5, 1.0)
+    pairs = zeros(3)
+    for (b, w_ref) in zip(s.ref.emitters, _site_weights(s.ref)), (a, w) in zip(s.sd.emitters, s.w)
+        d = hypot(a.x - b.x - shift[1], a.y - b.y - shift[2])
+        2r < d < 1.0 && (pairs .+= w * w_ref .* (d .< within))
+    end
+    pairs .-= sqrt.(pairs)
+    return max(0.0, maximum(pairs .* r^2 ./ (within .^ 2 .- (2r)^2)))
 end
 
 """
@@ -420,15 +440,27 @@ end
 """
 The localizations `keep` of `smld`, whose drift within datasets `intra` has been taken off (`nothing`: there was none), with
 the drift of all their frames taken off instead of that of one: a joined localization has the mean position of its frames and
-the number of the first. It is taken to last as many frames as it is worth, or to the end of its dataset.
+the number of the first. How long it lasted it does not say. It is taken to last until the next one at its place (150 nm) that
+is worth a quarter of it or more, or to the last frame recorded in its dataset: right for a bead that stays on, also where
+lost frames cut it in two. Its brightness would mislead: a bead can be as dim as a molecule or far brighter.
 """
 function _whole_span(smld::SMLD, keep::Vector{Int}, worth::Vector{Float64}, intra)
     some = deepcopy(filter_emitters(smld, keep))
-    intra === nothing && return some
-    for (e, frames) in zip(some.emitters, worth[keep])
+    (intra === nothing || isempty(keep)) && return some
+    (seen, last_seen) = (zeros(Int, length(intra)), zeros(Int, length(intra)))
+    for e in smld.emitters
+        seen[e.dataset] += 1
+        last_seen[e.dataset] = max(last_seen[e.dataset], e.frame)
+    end
+    precise = findall(>(_SEEN_OVER[2]), worth)
+    places = isempty(precise) ? nothing : KDTree(reduce(hcat, [Float64(e.x), Float64(e.y)] for e in smld.emitters[precise]))
+    for (e, own) in zip(some.emitters, worth[keep])
         drift = intra[e.dataset]
-        last = max(e.frame, floor(Int, min(e.frame + frames - 1, _frame_count(drift))))
-        span = unique(round.(Int, range(e.frame, last; length = 20)))
+        ending = seen[e.dataset] > 100 ? last_seen[e.dataset] : _frame_count(drift)
+        near = places === nothing ? Int[] : precise[inrange(places, [Float64(e.x), Float64(e.y)], 0.15)]
+        next = minimum((smld.emitters[i].frame for i in near if smld.emitters[i].dataset == e.dataset &&
+                        smld.emitters[i].frame > e.frame && worth[i] > own / 4); init = ending + 1)
+        span = unique(round.(Int, range(e.frame, max(e.frame, next - 1); length = 20)))
         back = evaluate_drift(drift, e.frame) .- mean(evaluate_drift(drift, frame) for frame in span)
         e.x += back[1]
         e.y += back[2]
@@ -452,7 +484,7 @@ function _precise_sites(ref::SMLD, sd::SMLD, n_dims::Int; intra = nothing)
         !isempty(sites) && length(in_ref) == length(last(sites).ref.emitters) && length(in_sd) == length(last(sites).w) && continue    # the same ones
         (a, b) = (_whole_span(ref, in_ref, worth_ref, intra), _whole_span(sd, in_sd, worth_sd, intra))
         w = _site_weights(b)
-        push!(sites, _Sites(a, _coord_tree(a, n_dims), b, w, sum(_site_weights(a)) * sum(w) / cells, 2^n_dims * cells))
+        push!(sites, _Sites(a, _coord_tree(a, n_dims), b, w, sum(_site_weights(a)) * sum(w) / cells, 2^n_dims * cells, true))
     end
     return sites
 end
@@ -555,7 +587,7 @@ function _shown(ref::SMLD, sd::SMLD, tree, shift::Vector{Float64})
     need[some] .= true
     w = _occupancy_weights(sd, need; sep = 2 * _CC_VERIFY_RADIUS)[some]
     cells = _cells(ref, sd, length(shift))
-    s = _Sites(ref, tree, filter_emitters(sd, collect(some)), w, 0.0, 2^length(shift) * cells)
+    s = _Sites(ref, tree, filter_emitters(sd, collect(some)), w, 0.0, 2^length(shift) * cells, false)
     beside = _beside(s, shift)
     expected = max(beside, min(2 * beside + 3, length(ref.emitters) * sum(w) / cells))
     return _log_shifts(s.places, _matched(s, shift), expected) < _SURE
@@ -569,7 +601,9 @@ chance explains what it brings together and the sites seen many times show a shi
 molecules of one dataset do not return in another and a few beads do: more molecules than beads meet by chance under some shift.
 Then the shift is found and refined as in `align_smld` (`_align_seed`, `_refine_on`; without the fit where `maxn` is
 0), from the cross-correlations and the shifts `also`. Where blinks were joined over frames, a bead is not seen many times but
-is precise: then the shift is that of `_precise_shift`, with `intra` the drift within datasets that was taken off.
+is precise: then the shift is that of `_precise_shift`, with `intra` the drift within datasets that was taken off. To stay at
+one of `also`, the shift the dataset has, less is asked than to move: a place found beyond doubt on one dataset is less sure on
+all the others together, whose own bright spots add up. `_warn_apart` asks as much of it as of any other.
 """
 function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn::Int; also = Vector{Float64}[], intra = nothing)
     _shown(ref, sd, tree, kept) && return kept
@@ -581,7 +615,8 @@ function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn:
     beyond_doubt = min(_SURE, 2 * chance)
     seed.k > 1 && seed.chance < beyond_doubt && return maxn == 0 ? seed.shift : _refine_on(sites[seed.k], seed.shift, maxn)
     precise = _precise_shift(_precise_sites(ref, sd, n_dims; intra), n_dims; limit = _CC_MAX_SHIFT)
-    return precise.chance < beyond_doubt ? precise.shift : kept
+    stays = any(has -> norm(precise.shift .- has) <= _CC_VERIFY_RADIUS, also)
+    return precise.chance < (stays ? min(_DOUBT, chance) : beyond_doubt) ? precise.shift : kept
 end
 
 """
