@@ -700,7 +700,7 @@ end
 Recover a full 2D affine transform between two SMLDs using local
 cross-correlation shifts measured on a grid of sub-regions, weighted
 by CC quality and localization density.
-The global shift uses histograms capped at 4 localizations per bin; tile
+The global shift is that of `align_smld` (`_align_seed`), or of all localizations where chance explains that one; tile
 cross-correlations use uncapped Gaussian-rendered images.
 
 Algorithm:
@@ -722,7 +722,10 @@ function find_affine_shift_field(smld1::S, smld2::S;
     nDims(smld1) == 2 || error("find_affine_shift_field: only 2D supported")
 
     # --- Step 1: global CC shift ---
-    global_shift = findshift(smld1, smld2; histbinsize=histbinsize, maxcount=_CC_MAXCOUNT)
+    # A rotation of 1 degree moves a site 13 μm from its center by 0.2 μm: few sites may meet under the right shift. Where
+    # chance explains them, the correlation of all localizations decides, which finds shared beads in turned channels too
+    seed = _align_seed(smld1, smld2, _shared_sites(smld1, smld2, _site_weights(smld1), 2), histbinsize)
+    global_shift = seed.chance > _DOUBT ? findshift(smld1, smld2; histbinsize) : seed.shift
     smld2_shifted = deepcopy(smld2)
     correctdrift!(smld2_shifted, global_shift)
 

@@ -8,14 +8,12 @@ Align a vector of independent SMLD structures to a common reference (the first).
 Each SMLD is assumed to be an independent acquisition of the same FOV/structure.
 All SMLDs must have the same concrete SMLD type and share the same camera field
 (the same x and y edge limits). Cross-correlation requires both for every method.
-Cross-correlation histograms are capped at 4 localizations per bin to limit how much
-any heavily populated bin counts, so a single bright spot no longer captures the
-peak (an aggregate spread over many bins still can); affine tiles use uncapped
-Gaussian-rendered images. For `transform=:shift`, the correlation with each occupied bin
-counted once is tried too, and its shift is taken where it clearly puts more sites within 30 nm of
-the reference. A warning says when fewer than 5 sites lie there, or when the two shifts differ and
-neither is clearly better. Between SMLDs with many molecules of their own chance can bring enough
-sites together: no warning is not a proof.
+The shift is searched by three cross-correlations: of all localizations, of at most 4 per histogram bin,
+and of one per bin. The first finds a few fiducial beads among thousands of molecules that each SMLD has of
+its own; the others find shared molecules beside a bright spot that only one SMLD has. Of the three,
+the shift whose matching sites exceed chance most is taken, over all sites or over those seen many times,
+and `method=:entropy` refines it on those sites. A warning says when chance alone explains the matches:
+the shift can then be wrong by micrometers.
 
 # Arguments
 - `smlds`: Vector of SMLD structures (>= 2 required)
@@ -267,65 +265,111 @@ function _similarity_from_correction(a, b, d, e, centroid, shift)
     return AffineTransform2D(θ, s, tx, ty)
 end
 
-"Lead in sites (`_overlap_leads` z) by which one alignment shift counts as better than another (`_align_seed`)."
-const _SEED_Z = 1.5
+# --- Which shift: how far the sites it brings together exceed chance ---
 
-"Localizations within `_OCC_SEP` above which a site counts as much seen, as a bead is (`_align_seed`)."
-const _MUCH_SEEN = 20
+"""
+Sites are compared all together and among those localized more than each of these numbers of times: a bead
+is seen in every frame, and a few shared ones say more than thousands of molecules that each SMLD has of its own.
+"""
+const _SEEN_OVER = (0, 10, 30, 100, 300, 1000)
 
-"Sites of an SMLD on the reference below which `align_smld` warns (`_warn_doubt`)."
-const _FEW_SITES = 5
+"Shifts as good that chance would give, above which a shift is in doubt (`_chance`)."
+const _DOUBT = log(0.05)
 
-"Sites (`_occupancy`) of `sd` within `_CC_VERIFY_RADIUS` of the reference in `tree` after `shift`."
-function _sites_on(sd::SMLD, shift::Vector{Float64}, tree, n_dims::Int)
-    inside = _overlap_inliers(sd, shift, tree, _CC_VERIFY_RADIUS, n_dims)
-    return _occupancy(_occupancy_weights(sd, inside), inside)
+"The sites of a reference and an SMLD seen more than a number of times, as `_chance` compares them."
+struct _Sites{S<:SMLD,T}
+    ref::S                      # localizations of the reference
+    tree::T                     # the same as a k-d tree
+    sd::S                       # localizations of the SMLD
+    w::Vector{Float64}          # their weights: a site sums to about 1
+    expected::Float64           # sites of `sd` on one of the reference by chance, were all spread evenly
+    places::Float64             # shifts that differ, over the field
+end
+
+"Sites of `ref` and `sd` for `_chance`, one entry for each of `_SEEN_OVER` that both have; `w_ref` from `_site_weights(ref)`."
+function _shared_sites(ref::SMLD, sd::SMLD, w_ref::Vector{Float64}, n_dims::Int)
+    w_sd = _site_weights(sd)
+    r = _CC_VERIFY_RADIUS
+    edges_x, edges_y = ref.camera.pixel_edges_x, ref.camera.pixel_edges_y
+    field, cell = (edges_x[end] - edges_x[1]) * (edges_y[end] - edges_y[1]), π * r^2
+    if n_dims == 3
+        (low, high) = extrema(e.z for s in (ref, sd) for e in s.emitters)
+        field, cell = field * max(high - low, 4r / 3), cell * 4r / 3
+    end
+    sites = _Sites[]
+    for seen in _SEEN_OVER
+        in_ref, in_sd = (seen == 0 ? eachindex(w) : findall(<(1 / seen), w) for w in (w_ref, w_sd))
+        (isempty(in_ref) || isempty(in_sd)) && break
+        (ref_seen, sd_seen) = seen == 0 ? (ref, sd) : (filter_emitters(ref, in_ref), filter_emitters(sd, in_sd))
+        expected = sum(w_ref[in_ref]) * sum(w_sd[in_sd]) * cell / field
+        push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * field / cell))
+    end
+    return sites
+end
+
+"Weight of each localization, so that a site sums to about 1 however often it was seen and however wide it is."
+_site_weights(sd::SMLD) = _occupancy_weights(sd; sep = 2 * _CC_VERIFY_RADIUS)
+
+"""
+    _chance(sites, shift) -> (chance, k)
+
+Logarithm of how many shifts of the field would by chance bring as many sites onto the reference as `shift` does,
+for the entry `sites[k]` where that is smallest. The more negative, the better the shift; above
+`_DOUBT` chance alone explains it.
+
+A site is on the reference within `_CC_VERIFY_RADIUS`. The number expected by chance is the larger of the one for sites
+spread evenly and the one found 200 nm beside `shift` (median of four sides): in a cell more sites meet at any shift. The
+probability of `k` sites or more where `m` are expected is at most `exp(-(k log(k / m) - k + m))` (Chernoff, Poisson).
+"""
+function _chance(sites::Vector{_Sites}, shift::Vector{Float64})
+    n_dims = length(shift)
+    on(s, moved) = _occupancy(s.w, _overlap_inliers(s.sd, moved, s.tree, _CC_VERIFY_RADIUS, n_dims))
+    beside = [shift .+ 0.2 .* (axis .== 1:n_dims) .* side for axis in 1:2 for side in (-1, 1)]
+    return findmin(sites) do s
+        k = on(s, shift)
+        m = k == 0 ? 0.0 : max(s.expected, median(on(s, moved) for moved in beside))
+        log(s.places) - (k > m ? k * log(k / m) - k + m : 0.0)
+    end
 end
 
 """
-    _align_seed(ref, sd, tree, n_dims, histbinsize; limit = Inf) -> (; shift, sites, rival, cc)
+    _align_seed(ref, sd, sites, histbinsize; limit = Inf) -> (; shift, chance, k, far)
 
-The shift of `sd` from `ref` that an alignment starts from, and the sites it puts on the reference
-(`tree`). It is the capped cross-correlation's (`cc`; zero where that has a component over
-`limit`), unless the correlation that counts every occupied bin once finds one more than
-`_CC_VERIFY_RADIUS` away that clearly puts more sites there. With about 10 shared sites or fewer, a
-bright spot that only one of the two has, filling several bins to the cap, can outweigh them in
-`cc`. The capped shift stays where it clearly leads in much-seen sites: a few shared beads are few
-sites, and among many molecules of their own chance brings as many together elsewhere.
+The shift of `sd` from `ref` that an alignment starts from: of the cross-correlations of all localizations, of at most
+`_CC_MAXCOUNT` a bin and of one a bin, the shift whose sites on the reference exceed chance most, with what `_chance`
+returns for it. The first finds a few beads among thousands of molecules that each SMLD has of its own, but a bright spot
+that only one of them has captures it; the second and third find shared molecules beside such spots. Of those within twice
+`_CC_VERIFY_RADIUS` of that shift, which bring the same sites together, the one that brings them closest is taken (`_apart`).
 
-`rival` is `(shift, sites)` of the shift not taken where neither clearly leads, else `nothing`.
+A shift with a component over `limit` is not taken, and with none left the shift is zero. `far` is `(shift, chance)` of the
+best of those not taken, else `nothing`.
 """
-function _align_seed(ref, sd, tree, n_dims::Int, histbinsize; limit::Real = Inf)
-    cc, once = (Float64.(findshift(ref, sd; histbinsize, maxcount)) for maxcount in (_CC_MAXCOUNT, 1))
-    shift = maximum(abs, cc) <= limit ? cc : zeros(n_dims)
-    if maximum(abs, once) > limit || norm(once .- shift) <= _CC_VERIFY_RADIUS
-        return (; shift, sites = _sites_on(sd, shift, tree, n_dims), rival = nothing, cc)
-    end
-    on, on_once = (_overlap_inliers(sd, s, tree, _CC_VERIFY_RADIUS, n_dims) for s in (shift, once))
-    w = _occupancy_weights(sd, on .| on_once)
-    much_seen = w .* (w .< 1 / _MUCH_SEEN)
-    leads(a, b, w) = _overlap_leads(a, b; z = _SEED_Z, w)
-    beads = leads(on, on_once, much_seen)
-    if leads(on_once, on, w) && !beads
-        return (; shift = once, sites = _occupancy(w, on_once), rival = nothing, cc)
-    end
-    clear = beads || leads(on, on_once, w)
-    return (; shift, sites = _occupancy(w, on), rival = clear ? nothing : (once, _occupancy(w, on_once)), cc)
+function _align_seed(ref, sd, sites, histbinsize; limit::Real = Inf)
+    found = unique(Float64.(findshift(ref, sd; histbinsize, maxcount)) for maxcount in (nothing, _CC_MAXCOUNT, 1))
+    best(shifts) = isempty(shifts) ? nothing : argmin(first, [(_chance(sites, shift)..., shift) for shift in shifts])
+    near = [shift for shift in found if maximum(abs, shift) <= limit]
+    isempty(near) && push!(near, zero(first(found)))
+    (_, k, shift) = best(near)
+    shift = argmin(other -> _apart(sites[k], other), [other for other in near if norm(other - shift) <= 2 * _CC_VERIFY_RADIUS])
+    (chance, k) = _chance(sites, shift)
+    far = best(setdiff(found, near))
+    return (; shift, chance, k, far = far === nothing ? nothing : (last(far), first(far)))
 end
 
-"""
-Warn where the shift found for `smlds[i]` can be wrong: it puts fewer than `_FEW_SITES` sites on the
-reference, or the two correlations disagreed and neither clearly led (`rival`, `_align_seed`).
-"""
-function _warn_doubt(i::Int, shift::Vector{Float64}, sites::Float64, rival)
-    found = "SMLMDriftCorrection: align_smld: smlds[$i]: the shift found, $(round.(shift, digits=3)) μm, puts about " *
-            "$(round(sites, digits=1)) of its sites within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of smlds[1]. "
-    if sites < _FEW_SITES
-        @warn(found * "So few can agree by chance: the shift can be wrong by micrometers")
-    elseif rival !== nothing
-        @warn(found * "Another, $(round.(rival[1], digits=3)) μm, puts about $(round(rival[2], digits=1)) there: too " *
-              "close to tell which is right")
+"Distance (μm) of the localizations of an entry of `_shared_sites` from the nearest of the reference after `shift`, each counted up to `_CC_VERIFY_RADIUS`, summed over sites."
+function _apart(s::_Sites, shift::Vector{Float64})
+    n_dims = length(shift)
+    return sum(zip(s.sd.emitters, s.w)) do (e, w)
+        at = n_dims == 3 ? [e.x - shift[1], e.y - shift[2], e.z - shift[3]] : [e.x - shift[1], e.y - shift[2]]
+        w * min(nn(s.tree, at)[2], _CC_VERIFY_RADIUS)
     end
+end
+
+"Warn where chance explains the sites that the shift found for `smlds[i]` brings onto the reference (`_chance`)."
+function _warn_doubt(i::Int, shift::Vector{Float64}, chance::Float64)
+    chance > _DOUBT || return
+    @warn("SMLMDriftCorrection: align_smld: smlds[$i]: the shift found, $(round.(shift, digits=3)) μm, brings no more of its sites " *
+          "within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of those of smlds[1] than chance does: the shift can be wrong by micrometers")
     return
 end
 
@@ -333,11 +377,12 @@ end
 
 function _align_fft!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
-    tree_ref = _coord_tree(smlds[1], ndims_ref)
+    w_ref = _site_weights(smlds[1])
     Threads.@threads for i in 2:N
-        seed = _align_seed(smlds[1], smlds[i], tree_ref, ndims_ref, config.histbinsize)
+        sites = _shared_sites(smlds[1], smlds[i], w_ref, ndims_ref)
+        seed = _align_seed(smlds[1], smlds[i], sites, config.histbinsize)
         shifts[i] = seed.shift
-        _warn_doubt(i, seed.shift, seed.sites, seed.rival)
+        _warn_doubt(i, seed.shift, seed.chance)
     end
 end
 
@@ -354,41 +399,52 @@ function _align_choose(sd, refined, θ_cc, tree, n_dims, cost)
 end
 
 """
-Warn about the shift `kept` for `smlds[i]`: that the capped cross-correlation's (`seed.cc`) was not
-applied because a component is over 5 μm, where that one puts more sites on the reference; else
-what `_warn_doubt` finds.
+Warn about the shift `kept` for `smlds[i]`: that a cross-correlation shift was not applied because a component is over
+5 μm, where that one exceeds chance more (`seed.far`); else what `_warn_doubt` finds.
 """
-function _warn_kept(i::Int, sd::SMLD, seed, kept::Vector{Float64}, tree, n_dims::Int)
-    sites = _sites_on(sd, kept, tree, n_dims)
-    dropped = _cc_too_far(seed.cc) ? _sites_on(sd, seed.cc, tree, n_dims) : 0.0
-    _occ_gt(dropped, sites) || return _warn_doubt(i, kept, sites, seed.rival)
+function _warn_kept(i::Int, sites, seed, kept::Vector{Float64})
+    (chance, _) = _chance(sites, kept)
+    (seed.far === nothing || seed.far[2] >= min(chance, _DOUBT)) && return _warn_doubt(i, kept, chance)
     @warn("SMLMDriftCorrection: align_smld: smlds[$i]: the cross-correlation shift of " *
-          "$(round.(seed.cc, digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
-          "It puts about $(round(dropped, digits=1)) of its sites within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of " *
-          "smlds[1]; the returned shift of $(round.(kept, digits=2)) μm puts about $(round(sites, digits=1)) there. " *
-          "method=:fft applies a shift of any size")
+          "$(round.(seed.far[1], digits=2)) μm has a component over 5 μm, which method=:entropy does not apply. " *
+          "It brings more sites onto those of smlds[1] than chance does, and exceeds chance more than the returned shift of " *
+          "$(round.(kept, digits=2)) μm. method=:fft applies a shift of any size")
     return
 end
 
 function _align_entropy!(shifts, smlds, ndims_ref, config)
     N = length(smlds)
-
-    # Extract reference coords once (shared across threads, read-only)
-    ref_emitters = smlds[1].emitters
-    x_ref = Float64[e.x for e in ref_emitters]
-    y_ref = Float64[e.y for e in ref_emitters]
-    σ_x_ref = Float64[e.σ_x for e in ref_emitters]
-    σ_y_ref = Float64[e.σ_y for e in ref_emitters]
-    if ndims_ref == 3
-        z_ref = Float64[e.z for e in ref_emitters]
-        σ_z_ref = Float64[e.σ_z for e in ref_emitters]
-    end
-    N_ref = length(ref_emitters)
-    tree_ref = _coord_tree(smlds[1], ndims_ref)
+    w_ref = _site_weights(smlds[1])
 
     Threads.@threads for i in 2:N
-        # Extract target coords
-        emitters_i = smlds[i].emitters
+        # CC initial guess
+        sites = _shared_sites(smlds[1], smlds[i], w_ref, ndims_ref)
+        seed = _align_seed(smlds[1], smlds[i], sites, config.histbinsize; limit=_CC_MAX_SHIFT)
+        θ_cc = seed.shift
+
+        # Of an SMLD, all localizations left have uncertainties or none has (`_usable`)
+        if !all(s -> _known(first(s.emitters), ndims_ref == 3), (smlds[1], smlds[i]))
+            @warn("SMLMDriftCorrection: align_smld: smlds[1] or smlds[$i] has no uncertainty that is finite and above 0, which " *
+                  "the entropy needs: the shift of the cross-correlation is returned as it is")
+            shifts[i] = θ_cc
+            _warn_kept(i, sites, seed, θ_cc)
+            continue
+        end
+
+        # The fit sees the sites that show the shift: among thousands of molecules that each SMLD has of its own,
+        # a few beads would not decide it
+        (; ref, tree, sd) = sites[seed.k]
+        ref_emitters = ref.emitters
+        x_ref = Float64[e.x for e in ref_emitters]
+        y_ref = Float64[e.y for e in ref_emitters]
+        σ_x_ref = Float64[e.σ_x for e in ref_emitters]
+        σ_y_ref = Float64[e.σ_y for e in ref_emitters]
+        if ndims_ref == 3
+            z_ref = Float64[e.z for e in ref_emitters]
+            σ_z_ref = Float64[e.σ_z for e in ref_emitters]
+        end
+        N_ref = length(ref_emitters)
+        emitters_i = sd.emitters
         x_i = Float64[e.x for e in emitters_i]
         y_i = Float64[e.y for e in emitters_i]
         σ_x_i = Float64[e.σ_x for e in emitters_i]
@@ -398,19 +454,6 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         if ndims_ref == 3
             z_i = Float64[e.z for e in emitters_i]
             σ_z_i = Float64[e.σ_z for e in emitters_i]
-        end
-
-        # CC initial guess
-        seed = _align_seed(smlds[1], smlds[i], tree_ref, ndims_ref, config.histbinsize; limit=_CC_MAX_SHIFT)
-        θ_cc = seed.shift
-
-        # Of an SMLD, all localizations left have uncertainties or none has (`_usable`)
-        if !all(s -> _known(first(s.emitters), ndims_ref == 3), (smlds[1], smlds[i]))
-            @warn("SMLMDriftCorrection: align_smld: smlds[1] or smlds[$i] has no uncertainty that is finite and above 0, which " *
-                  "the entropy needs: the shift of the cross-correlation is returned as it is")
-            shifts[i] = θ_cc
-            _warn_kept(i, smlds[i], seed, θ_cc, tree_ref, ndims_ref)
-            continue
         end
 
         # Build entropy cost function (same pattern as findinter!)
@@ -474,8 +517,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             state.needs_initial_build = true
             entropy_cost(θ)
         end
-        shifts[i] = _align_choose(smlds[i], Float64.(res.minimizer), θ_cc,
-                                  tree_ref, ndims_ref, cost)
-        _warn_kept(i, smlds[i], seed, shifts[i], tree_ref, ndims_ref)
+        shifts[i] = _align_choose(sd, Float64.(res.minimizer), θ_cc, tree, ndims_ref, cost)
+        _warn_kept(i, sites, seed, shifts[i])
     end
 end

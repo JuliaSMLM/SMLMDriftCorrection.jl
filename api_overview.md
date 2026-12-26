@@ -159,7 +159,7 @@ Align a vector of independent SMLD structures to a common reference (smlds[1]).
 For `method=:entropy`, registered mode's overlap arbiter picks the basin by occupancy and uses lower entropy among candidates within 30 nm of the winner that it does not significantly lead at the site level.
 
 **Transform modes:**
-- `transform=:shift` (default): Translation only. Methods: `:entropy` (CC + entropy refinement + overlap arbiter) or `:fft` (CC only). The CC with each occupied bin counted once is tried too and taken where it clearly puts more sites within 30 nm of the reference; a warning is logged when fewer than 5 lie there, or when the two CCs disagree and neither is clearly better.
+- `transform=:shift` (default): Translation only. Methods: `:entropy` (CC + entropy refinement + overlap arbiter) or `:fft` (CC only). Of the CCs of all localizations, of at most 4 per bin and of one per bin, the shift whose matching sites exceed chance most is taken; a warning is logged when chance alone explains them.
 - `transform=:affine`: Full 2D affine (anisotropic scale + rotation + shear + translation). Uses a 5×5 grid of local CC shifts and a quality-weighted least-squares affine fit, with two passes for refinement. See the `align_smld` docstring for requirements.
 
 **Arguments:**
@@ -255,8 +255,8 @@ Find shift between two SMLDs via cross-correlation of histogram images. Returns 
 `maxcount` (a positive integer) clips each histogram bin to at most that many localizations before correlating,
 limiting how much any heavily populated bin counts, so a single bright spot no longer captures the peak
 (an aggregate spread over many bins still can); `nothing` correlates raw counts.
-Every cross-correlation in `driftcorrect` and `align_smld` uses `maxcount=4`, except the affine tiles,
-which use uncapped Gaussian-rendered images, and the second one of `transform=:shift`, which uses `maxcount=1`.
+Every cross-correlation in `driftcorrect` uses `maxcount=4`. `align_smld` tries `nothing`, 4 and 1 for the shift;
+its affine tiles use uncapped Gaussian-rendered images.
 
 ### find_affine_shift_field
 ```julia

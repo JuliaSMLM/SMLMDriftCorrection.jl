@@ -47,7 +47,7 @@ end
     for seed in 1:12
         (shift, warnings) = found(channels(seed; shared = 4, spots = 1), method)
         @test right(shift) || length(warnings) == 1
-        # no site in common: named as resting on few sites, or as an offset over 5 μm that is not applied
+        # no site in common
         @test length(found(channels(seed; own = 10), method)[2]) == 1
     end
 end
@@ -60,18 +60,51 @@ end
     @test right(found(channels(1; beads = 5, own = 500), :entropy)[1])
 end
 
-@testset "Two shifts, and neither clearly better" begin
-    # no site in common, and enough of each channel's own for chance to bring five together
-    messages = reduce(vcat, [found(channels(seed; own = 200), :fft)[2] for seed in 1:6])
-    @test count(m -> occursin("too close to tell which is right", m), messages) >= 4
+@testset "Precise beads, seen in every frame, among molecules of each channel's own" begin
+    # A bead fills few bins when it is precise, so a cap on the bins makes it weigh no more than a molecule
+    camera = IdealCamera(1:256, 1:256, 0.1)
+    bead = GenericFluor(photons = 53000.0, k_off = 1e-3, k_on = 1e3)        # 4 nm in each frame
+    place() = (1 + 23.6 * rand(), 1 + 23.6 * rand())
+    function image(places, molecule, nframes)
+        fluorophores = [Emitter2DFit{Float64}(p..., 1.0, 0.0, 0.0, 0.0, 0.0, 0.0; σ_xy = 0.0, track_id = i) for (i, p) in enumerate(places)]
+        config = StaticSMLMConfig(σ_psf = 0.13, minphotons = 50, ndatasets = 1, nframes = nframes, framerate = 50.0)
+        return simulate(config; starting_conditions = fluorophores, molecule, camera)[1].emitters
+    end
+    function pair(seed; beads, own, spots = 0, offset = (0.11, -0.08))
+        Random.seed!(seed)
+        common = [place() for _ in 1:beads]
+        (a, b) = [vcat(image(vcat(common, [place() for _ in 1:spots]), bead, 500),
+                       image([place() for _ in 1:own], GenericFluor(photons = 5000.0, k_off = 50.0, k_on = 0.5), 500)) for _ in 1:2]
+        for e in b
+            e.x += offset[1]
+            e.y += offset[2]
+        end
+        return [BasicSMLD(e, camera, 500, 1, Dict{String,Any}()) for e in (a, b)]
+    end
+    near(result) = right(result[1], (0.11, -0.08))
+    for method in (:fft, :entropy), (beads, own, spots) in ((3, 1000, 0), (5, 2000, 0), (5, 2000, 2))
+        results = [found(pair(seed; beads, own, spots), method) for seed in 1:4]
+        @test all(near, results)
+        @test all(isempty(last(result)) for result in results)
+    end
+    # one bead is found, but nothing in the data tells it from two spots that are not the same: a warning
+    single = found(pair(1; beads = 1, own = 500), :fft)
+    @test near(single)
+    @test length(single[2]) == 1
+end
+
+@testset "Many molecules and none in common" begin
+    for seed in 1:6
+        @test occursin("than chance does", only(found(channels(seed; own = 200), :fft)[2]))
+    end
 end
 
 @testset "An offset over 5 μm is reported only where it puts more sites on the reference" begin
     # the two bright spots, more than 5 μm apart, win the capped correlation; the ten shared sites decide
     seeds = filter(1:60) do seed
         (a, b) = channels(seed; shared = 10, spots = 1)
-        seed_shift = DC._align_seed(a, b, DC._coord_tree(a, 2), 2, 0.05; limit = 5.0)
-        maximum(abs, seed_shift.cc) > 5 && right(seed_shift.shift)
+        seed_shift = DC._align_seed(a, b, DC._shared_sites(a, b, DC._site_weights(a), 2), 0.05; limit = 5.0)
+        maximum(abs, DC.findshift(a, b; histbinsize = 0.05, maxcount = 4)) > 5 && right(seed_shift.shift)
     end
     @test length(seeds) >= 3
     for seed in first(seeds, 3)
