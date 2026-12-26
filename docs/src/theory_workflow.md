@@ -197,13 +197,13 @@ The 1 is what a localization without a partner has, a false one or a molecule se
 
 **Procedure:**
 1. **Link the datasets.** Every pair of datasets is cross-correlated on 50 nm histograms from which what is wider than 400 nm is taken out. A correlation links two datasets if its highest value is at least twice the next highest elsewhere. The clearest pair comes first, then the dataset that correlates most clearly with one of those already linked, or with all of them together. In 3D the shift in ``z`` is then the most common difference in depth of localizations that lie together in ``x`` and ``y``.
-2. **Climb** from there with distances widened by 100, 50, 25, 12 and 0 nm, once with the pull and once without it at first. A dataset takes the drift found without the pull only if that gains clearly: a pull that acts from the first step can hold real drift at zero, and without it sparse data take the drift that chance favors. Each step solves a weighted linear least-squares problem for all coefficients of all datasets, extended by L-BFGS.
+2. **Climb** from there with distances widened by 100, 50, 25, 12 and 0 nm, once with the pull and once without it at first. The higher result is taken, for all datasets or for single ones: a pull that acts from the first step can hold real drift at zero, and without it sparse data take the drift that chance favors. Each step solves a weighted linear least-squares problem for all coefficients of all datasets, extended by L-BFGS.
 3. **Datasets that share only beads** are not linked by step 1. They are placed by the search described under Dataset Modes, with the drift within them taken off, and the climb is repeated.
 4. The climb is repeated with its partners looked up again until no coefficient moves by 0.03 nm.
 
 A localization has at most 250 partners; where there are more, some are taken, evenly over the data, and count for the others. The same data give the same answer at every number of threads.
 
-**Input.** Join the localizations of each blink over frames first: the fit takes every localization as an independent observation, and those of one blink are not. A fiducial bead is then one localization in a dataset. It is taken to last to the last frame of the dataset and has the mean of the drift over its frames.
+**Input.** Join the localizations of each blink over frames first: the fit takes every localization as an independent observation, and those of one blink are not. A fiducial bead is then one localization in a dataset. It is taken to last to the last frame of the dataset and has the mean of the drift over its frames; one that goes dark early puts the shift off by up to half the drift within the dataset, without a warning.
 
 ## References
 

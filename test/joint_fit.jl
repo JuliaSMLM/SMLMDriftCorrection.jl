@@ -40,6 +40,24 @@ end
     @test all(isapprox(a.dm, b.dm; atol = 1e-4) for (a, b) in zip(info.model.inter, again.model.inter))
 end
 
+@testset "The gradient is that of the value, $ndims dimensions, $mode" for ndims in (2, 3), mode in (:registered, :continuous)
+    (smld, _) = drifting(6; ndims, ndatasets = 3, density = 0.3)
+    b = DC._Blinks(smld, DC.LegendrePolynomial(smld; degree = 2), mode == :continuous)
+    at = [0.004 * sin(7.0i) for i in CartesianIndices((3, 3, ndims)) .|> i -> i[1] + 3i[2] + 9i[3]]
+    pull = ntuple(_ -> 0.003, ndims)
+    near = DC._near(b, DC._placed(b, at), 0.05, 250, 8)
+    (_, gradient, solvers) = DC._look(b, near, at, 0.05, pull, true)
+    value(θ) = first(DC._look(b, near, θ, 0.05, pull, false))
+    for i in eachindex(at)
+        step = zeros(size(at))
+        step[i] = 1e-6
+        @test isapprox((value(at .+ step) - value(at .- step)) / 2e-6, gradient[i]; rtol = 1e-3, atol = 1e-2 * maximum(abs, gradient) / 100)
+    end
+    # the least-squares step never lowers the value
+    step = stack([reshape(solvers[a] \ vec(gradient[:, :, a]), 3, 3) for a in 1:ndims])
+    @test value(at .+ step) > value(at)
+end
+
 @testset "Datasets are linked the same way every time" begin
     # all links are found in parallel; 20 datasets of 300 localizations at fixed places, every molecule in each of them
     scattered(n) = 1 .+ 10.8 .* (mod(43758.5453 * sin(12.9898n), 1), mod(24634.6345 * sin(78.233n), 1))

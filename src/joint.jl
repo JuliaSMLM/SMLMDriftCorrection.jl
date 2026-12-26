@@ -26,9 +26,6 @@ const _GAP = 0.010
 "No localization is taken as better known than this (μm)."
 const _BEST_KNOWN = 0.001
 
-"By how much what is maximized has to gain before a dataset takes the drift found without the pull instead of the one found with it."
-const _CLEAR_GAIN = 10.0
-
 "Most partners of a localization: of more, some are taken and each stands for several."
 const _MOST_PARTNERS = 250
 
@@ -269,24 +266,23 @@ function _height(b::_Blinks{D}, θ::Array{Float64,3}, pull::NTuple{D,Float64}) w
 end
 
 """
-    _with_clear_drift(b, held, free, pull) -> θ
+    _higher(b, held, free, pull) -> θ
 
-`held`, climbed with the pull from the start, but for the datasets whose drift in `free`, climbed without it at first, is another one
-and gains more than `_CLEAR_GAIN`. A pull that acts from the first step can hold real drift at zero, which then shows clearly; without it a
-dataset with few localizations takes the drift that chance favors, which gains little.
+The higher of two climbs: `held`, with the pull from the start, which can hold real drift at zero, and `free`, without it at first, in which a dataset
+with few localizations takes the drift that chance favors. Where `held` is the higher one, a dataset still takes the drift of `free` if that alone gains.
 """
-function _with_clear_drift(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, pull::NTuple{D,Float64}) where {D}
+function _higher(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, pull::NTuple{D,Float64}) where {D}
     free = copy(free)
     free[1, :, :] .-= median(free[1, :, :] .- held[1, :, :]; dims = 1)              # a common shift of all changes nothing
     differ = [d for d in axes(held, 2) if maximum(abs, held[2:end, d, :] .- free[2:end, d, :]; init = 0.0) > _PULL]
     isempty(differ) && return held
     (θ, high) = (held, _height(b, held, pull))
-    _height(b, free, pull) - high > _CLEAR_GAIN * length(differ) && return free
+    _height(b, free, pull) > high && return free
     for d in differ
         next = copy(θ)
         next[:, d, :] = free[:, d, :]
         value = _height(b, next, pull)
-        value - high > _CLEAR_GAIN && ((θ, high) = (next, value))
+        value > high && ((θ, high) = (next, value))
     end
     return θ
 end
@@ -533,7 +529,7 @@ end
     _driftcorrect_joint!(model, smld, dataset_mode, verbose) -> (; iterations, converged, history)
 
 Fits the polynomials of all datasets and the shifts between them together, and writes them into `model`: started from the shifts that link
-the datasets (`_link_datasets`), climbed through ever narrower distances (`_with_clear_drift`). Datasets that share no molecules but a few
+the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). Datasets that share no molecules but a few
 beads are linked after that (`_link_on_beads`), with the drift within them taken off, and climbed again. In the end the partners are
 looked up again, the pull takes the size that the drift found asks for (`_pull`), and the climb is repeated until no coefficient moves by 0.03 nm.
 """
@@ -555,7 +551,7 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
     pull = least
     held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
     free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
-    θ = _with_clear_drift(b, held, free, pull)
+    θ = _higher(b, held, free, pull)
     (θ, pull) = _with_wide_pull(b, θ, free, pull, here)
     if length(unique(group[here])) > 1
         (more, group) = _link_on_beads(smld, _placed(b, θ), group)
