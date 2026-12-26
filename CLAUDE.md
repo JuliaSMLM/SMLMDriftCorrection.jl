@@ -298,7 +298,7 @@ All distance units are in **micrometers (μm)**.
 
 ### Localizations a Fit Cannot Use
 
-GaussMLE writes the uncertainty `Inf` for a fit that failed. One such localization makes the entropy `NaN` at every drift: until 0.2.11 the optimizer then returned zero drift with `converged = true`, or, with several datasets, the arbiter's `findfirst` returned `nothing` and the call stopped. Both `driftcorrect` methods and `align_smld` now fit on `_only(smld, _usable(smld))` (finite position, finite uncertainties above 0) and apply the correction to all localizations; `info.roi_indices` stays numbered as the input. Data without any usable uncertainty stop `driftcorrect` (not `:fft`), and `align_smld(method=:entropy)` returns the CC's shift for them. Core `test/failed_fits.jl`.
+GaussMLE writes the uncertainty `Inf` for a fit that failed. One such localization makes the entropy `NaN` at every drift: before 0.2.11 the optimizer then returned zero drift with `converged = true`, or, with several datasets, the arbiter's `findfirst` returned `nothing` and the call stopped. Both `driftcorrect` methods and `align_smld` now fit on `_only(smld, _usable(smld))` (finite position, finite uncertainties above 0) and apply the correction to all localizations; `info.roi_indices` stays numbered as the input. Data without any usable uncertainty stop `driftcorrect` (not `:fft`), and `align_smld(method=:entropy)` returns the CC's shift for them. Core `test/failed_fits.jl`.
 
 ### SMLMData Compatibility and Emitter Types
 
