@@ -71,12 +71,24 @@ end
     @test count(warns, left) >= 4
 end
 
+@testset "Drift that is the same in every dataset does not count as chance, $ndatasets datasets" for ndatasets in (10, 13, 20)
+    # The stage settles, or steps, at each start: where the parts of a group all lie at the same phase of a dataset, the group
+    # is as far off as the drift. With ten parts the step was missed in 10 and 20 datasets, with 13 in 13
+    s = hexamers(1; density = 1.0, ndatasets, nframes = 2000)
+    for left in ((d, t) -> (t < 0.3 ? 0.08 : 0.0, 0.0), (d, t) -> (0.25 * exp(-t / 0.12), 0.0))
+        check = check_of(moved(s, left))
+        @test check.chance < 0.25 * check.largest
+        @test warns(check)
+    end
+end
+
 @testset "Where chance alone moves the groups far, the check says that it cannot tell" begin
     slices = [DC.TimeSlice((1, 1:100, 200, 0.3, 0.0)), DC.TimeSlice((1, 101:200, 200, 0.0, 0.0))]
     said(largest, chance) = (logger = Test.TestLogger(); with_logger(() -> DC._warn_unchecked([400], (; largest, chance, slices)), logger); [string(l.message) for l in logger.logs])
     @test occursin("cannot tell whether it is right", only(said(0.3, 0.2)))
     @test isempty(said(0.3, 0.1))          # clearly over chance: `_warn_slices` names the slice
-    @test isempty(said(0.03, 0.02))
+    @test occursin("cannot tell whether it is right", only(said(0.04, 0.03)))
+    @test isempty(said(0.03, 0.02))        # not over twice the limit of a warning
     @test isempty(said(0.3, NaN))
 end
 

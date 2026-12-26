@@ -76,10 +76,14 @@ function _slice_check(smld::SMLD, parts::Vector{Int})
     m = length(slices)
     m >= 2 || return (largest = NaN, chance = NaN, slices = TimeSlice[])
 
-    # The groups for the chance level: ten runs each, so a blink stays in one group
+    # The groups for the chance level: runs of localizations, so a blink stays in one group. Their number is a prime that does
+    # not divide that of the pieces: ten runs would all fall at the same phase of 10 or 20 datasets, and drift that is the
+    # same in every dataset, as where the stage settles at each start, would move the whole group and count as chance
     in_time = reduce(vcat, pieces)
-    run = minimum(length, slices) ÷ 10
-    even(g) = reduce(vcat, [in_time[floor(Int, (t + mod(g * _GOLDEN, 1)) / 10 * (length(in_time) - run)) .+ (1:run)] for t in 0:9])
+    n_runs = first(r for r in (13, 11, 17) if length(pieces) % r != 0)      # 13 * 11 * 17 pieces would be too many for slices
+    run = minimum(length, slices) ÷ n_runs
+    start(g, t) = floor(Int, (t + mod(g * _GOLDEN, 1)) / n_runs * (length(in_time) - run))
+    even(g) = reduce(vcat, [in_time[start(g, t) .+ (1:run)] for t in 0:(n_runs - 1)])
 
     density = 1 ./ _occupancy_weights(smld)     # localizations within _OCC_SEP of each
     x, y = [Float64(e.x) for e in emitters], [Float64(e.y) for e in emitters]
@@ -276,8 +280,8 @@ end
 Warn about what the check (`_slice_check`) cannot judge: pieces fitted by themselves (datasets,
 or chunks; `counts` localizations each) with fewer than `_SLICE_MIN_LOCS`, on which a fit can
 end micrometers off with `converged = true`, slices that find too few partners among the
-other localizations, and data in which chance alone makes shifts over `_SLICE_APART` that no slice
-clearly exceeds. Pieces without localizations are not counted.
+other localizations, and data in which the farthest slice is over twice `_SLICE_LIMIT` off, but not
+clearly farther than chance alone would put it. Pieces without localizations are not counted.
 """
 function _warn_unchecked(counts::Vector{Int}, check)
     counts = filter(>(0), counts)
@@ -297,7 +301,7 @@ function _warn_unchecked(counts::Vector{Int}, check)
               "$(round(Int, _SLICE_RANGE)) μm to tell whether they lie beside the rest. The correction can be right or wrong; the data " *
               "do not say. Or these slices lie farther off")
     end
-    if _SLICE_APART < check.chance && check.largest <= 2 * check.chance
+    if 2 * _SLICE_LIMIT < check.largest <= 2 * check.chance
         @warn("SMLMDriftCorrection: the check of the correction cannot tell whether it is right: by chance alone, parts of these data come " *
               "out up to $(round(Int, 1000 * check.chance)) nm beside the rest, and no time slice lies clearly farther off (the farthest " *
               "$(round(Int, 1000 * check.largest)) nm). Too few molecules are seen again, or a dataset or chunk lies somewhere else")
