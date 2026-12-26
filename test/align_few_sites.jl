@@ -82,8 +82,8 @@ end
         return [BasicSMLD(e, camera, 500, 1, Dict{String,Any}()) for e in (a, b)]
     end
     near(result) = right(result[1], (0.11, -0.08))
-    for method in (:fft, :entropy), (beads, own, spots) in ((3, 1000, 0), (5, 2000, 0), (5, 2000, 2))
-        results = [found(pair(seed; beads, own, spots), method) for seed in 1:4]
+    for method in (:fft, :entropy), (beads, own, spots, pairs) in ((3, 1000, 0, 4), (5, 2000, 0, 4), (5, 2000, 2, 4), (10, 5000, 0, 2))
+        results = [found(pair(seed; beads, own, spots), method) for seed in 1:pairs]
         @test all(near, results)
         @test all(isempty(last(result)) for result in results)
     end

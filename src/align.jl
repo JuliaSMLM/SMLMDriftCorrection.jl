@@ -6,8 +6,8 @@
 
 Align a vector of independent SMLD structures to a common reference (the first).
 Each SMLD is assumed to be an independent acquisition of the same FOV/structure.
-All SMLDs must have the same concrete SMLD type and share the same camera field
-(the same x and y edge limits). Cross-correlation requires both for every method.
+All SMLDs must have the same concrete SMLD type. Their cameras may see different parts of the field
+and have different pixel sizes, as long as the positions are in one coordinate system.
 The shift is searched by three cross-correlations: of all localizations, of at most 4 per histogram bin,
 and of one per bin. The first finds a few fiducial beads among thousands of molecules that each SMLD has of
 its own; the others find shared molecules beside a bright spot that only one SMLD has. Of the three,
@@ -290,8 +290,8 @@ end
 function _shared_sites(ref::SMLD, sd::SMLD, w_ref::Vector{Float64}, n_dims::Int)
     w_sd = _site_weights(sd)
     r = _CC_VERIFY_RADIUS
-    edges_x, edges_y = ref.camera.pixel_edges_x, ref.camera.pixel_edges_y
-    field, cell = (edges_x[end] - edges_x[1]) * (edges_y[end] - edges_y[1]), π * r^2
+    (x_min, x_max, y_min, y_max) = _shared_field(ref, sd)
+    field, cell = (x_max - x_min) * (y_max - y_min), π * r^2
     if n_dims == 3
         (low, high) = extrema(e.z for s in (ref, sd) for e in s.emitters)
         field, cell = field * max(high - low, 4r / 3), cell * 4r / 3
