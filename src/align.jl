@@ -472,7 +472,7 @@ function _precise_shift(sites::Vector{_Sites}, n_dims::Int; limit::Real = Inf)
         isempty(differences) && continue
         d = reduce(hcat, differences)
         tree = KDTree(d; leafsize = 10)
-        near = inrangecount(tree, d, _CC_VERIFY_RADIUS)
+        near = _count_within(_PopKDTree(d), _CC_VERIFY_RADIUS, axes(d, 2))
         for _ in 1:5                                        # the five places where most lie: a site seen several times counts once in `_chance`
             i = argmax(near)
             near[i] == 0 && break
