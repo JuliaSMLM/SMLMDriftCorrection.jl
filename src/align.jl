@@ -276,6 +276,9 @@ const _SEEN_OVER = (0, 10, 30, 100, 300, 1000)
 "Shifts as good that chance would give, above which a shift is in doubt (`_chance`)."
 const _DOUBT = log(0.05)
 
+"Shifts as good that chance would give, below which a shift is beyond doubt (`_shift_on_sites`)."
+const _SURE = log(0.001)
+
 "The sites of a reference and an SMLD seen more than a number of times, as `_chance` compares them."
 struct _Sites{S<:SMLD,T}
     ref::S                      # localizations of the reference
@@ -289,23 +292,27 @@ end
 "Sites of `ref` and `sd` for `_chance`, one entry for each of `_SEEN_OVER` that both have; `w_ref` from `_site_weights(ref)`."
 function _shared_sites(ref::SMLD, sd::SMLD, w_ref::Vector{Float64}, n_dims::Int)
     w_sd = _site_weights(sd)
-    r = _CC_VERIFY_RADIUS
-    (x_min, x_max, y_min, y_max) = _shared_field(ref, sd)
-    field, cell = (x_max - x_min) * (y_max - y_min), π * r^2
-    if n_dims == 3
-        (low, high) = extrema(e.z for s in (ref, sd) for e in s.emitters)
-        field, cell = field * max(high - low, 4r / 3), cell * 4r / 3
-    end
+    cells = _cells(ref, sd, n_dims)
     sites = _Sites[]
     for seen in _SEEN_OVER
         in_ref, in_sd = (seen == 0 ? eachindex(w) : findall(<(1 / seen), w) for w in (w_ref, w_sd))
         (isempty(in_ref) || isempty(in_sd)) && break
         !isempty(sites) && length(in_ref) == length(last(sites).ref.emitters) && length(in_sd) == length(last(sites).w) && continue    # the same ones
         (ref_seen, sd_seen) = seen == 0 ? (ref, sd) : (filter_emitters(ref, in_ref), filter_emitters(sd, in_sd))
-        expected = sum(w_ref[in_ref]) * sum(w_sd[in_sd]) * cell / field
-        push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * field / cell))
+        expected = sum(w_ref[in_ref]) * sum(w_sd[in_sd]) / cells
+        push!(sites, _Sites(ref_seen, _coord_tree(ref_seen, n_dims), sd_seen, w_sd[in_sd], expected, 2^n_dims * cells))
     end
     return sites
+end
+
+"How many places of radius `_CC_VERIFY_RADIUS` the field of `ref` and `sd` has."
+function _cells(ref::SMLD, sd::SMLD, n_dims::Int)
+    r = _CC_VERIFY_RADIUS
+    (x_min, x_max, y_min, y_max) = _shared_field(ref, sd)
+    cells = (x_max - x_min) * (y_max - y_min) / (π * r^2)
+    n_dims == 2 && return cells
+    (low, high) = extrema(e.z for s in (ref, sd) for e in s.emitters)
+    return cells * max(high - low, 4r / 3) / (4r / 3)
 end
 
 "Weight of each localization, so that a site sums to about 1 however often it was seen and however wide it is."
@@ -323,21 +330,27 @@ spread evenly and the one found 200 nm beside `shift` (median of four sides): in
 probability of `k` sites or more where `m` are expected is at most `exp(-(k log(k / m) - k + m))` (Chernoff, Poisson).
 """
 function _chance(sites::Vector{_Sites}, shift::Vector{Float64})
-    beside = [shift .+ 0.2 .* (axis .== eachindex(shift)) .* side for axis in 1:2 for side in (-1, 1)]
-    chance(s, k, m) = log(s.places) - (k > m ? k * log(k / m) - k + m : 0.0)
     (least, entry) = (Inf, 1)
     for (j, s) in enumerate(sites)
         k = _matched(s, shift)
-        chance(s, k, s.expected) < least || continue        # more expected beside the shift can only raise it
-        step = max(1, length(s.w) ÷ 10_000)                 # about 10,000 localizations are enough for this number
-        value = chance(s, k, max(s.expected, median(_matched(s, moved; step) for moved in beside)))
+        _log_shifts(s.places, k, s.expected) < least || continue        # more expected beside the shift can only raise it
+        value = _log_shifts(s.places, k, max(s.expected, _beside(s, shift)))
         value < least && ((least, entry) = (value, j))
     end
     return (least, entry)
 end
 
+"Logarithm of how many of `places` shifts bring `k` sites or more together where `m` are expected (Chernoff bound, Poisson)."
+_log_shifts(places, k, m) = log(places) - (k > m ? k * log(k / m) - k + m : 0.0)
+
+"Sites on the reference 200 nm beside `shift`, median of four sides, from about 10,000 localizations."
+function _beside(s::_Sites, shift::Vector{Float64})
+    step = max(1, length(s.w) ÷ 10_000)
+    return median(_matched(s, shift .+ 0.2 .* (axis .== eachindex(shift)) .* side; step) for axis in 1:2 for side in (-1, 1))
+end
+
 """
-    _align_seed(ref, sd, sites, histbinsize; limit = Inf) -> (; shift, chance, k, far)
+    _align_seed(ref, sd, sites, histbinsize; limit = Inf, also = []) -> (; shift, chance, k, far)
 
 The shift of `sd` from `ref` that an alignment starts from: of the cross-correlations of all localizations, of at most
 `_CC_MAXCOUNT` a bin and of one a bin, the shift whose sites on the reference exceed chance most, with what `_chance`
@@ -345,11 +358,11 @@ returns for it. The first finds a few beads among thousands of molecules that ea
 that only one of them has captures it; the second and third find shared molecules beside such spots. Of those within twice
 `_CC_VERIFY_RADIUS` of that shift, which bring the same sites together, the one that brings them closest is taken (`_apart`).
 
-A shift with a component over `limit` is not taken, and with none left the shift is zero. `far` is `(shift, chance)` of the
+The shifts `also` are compared with those three. A shift with a component over `limit` is not taken, and with none left the shift is zero. `far` is `(shift, chance)` of the
 best of those not taken, else `nothing`.
 """
-function _align_seed(ref, sd, sites, histbinsize; limit::Real = Inf)
-    found = unique(Float64.(findshift(ref, sd; histbinsize, maxcount)) for maxcount in (nothing, _CC_MAXCOUNT, 1))
+function _align_seed(ref, sd, sites, histbinsize; limit::Real = Inf, also = Vector{Float64}[])
+    found = unique(vcat([Float64.(findshift(ref, sd; histbinsize, maxcount)) for maxcount in (nothing, _CC_MAXCOUNT, 1)], also))
     best(shifts) = isempty(shifts) ? nothing : argmin(first, [(_chance(sites, shift)..., shift) for shift in shifts])
     near = [shift for shift in found if maximum(abs, shift) <= limit]
     isempty(near) && push!(near, zero(first(found)))
@@ -414,6 +427,84 @@ function _align_choose(sd, refined, θ_cc, tree, n_dims, cost)
 end
 
 """
+Entropy fit of the shift on the sites that show it, from `seed`: among thousands of molecules that each SMLD has of its
+own, a few beads would not decide it. The overlap arbiter guards the basin, and departures from the seed are penalized as in
+`findinter!`, with λ = 1: 0.5 μm away adds 0.25 to the cost, much beside usual entropy differences (0.1 to 1).
+"""
+function _refine_on(s::_Sites, seed::Vector{Float64}, maxn::Int)
+    n_dims = length(seed)
+    q = _shift_sum(_coordinates(s.sd.emitters, n_dims)..., _coordinates(s.ref.emitters, n_dims)..., maxn)
+    refined = vec(fit_drift(q, Matrix(seed'), [Pull(1.0, [1.0], seed)]))
+    return _align_choose(s.sd, refined, seed, s.tree, n_dims, θ -> _shift_cost(q, θ))
+end
+
+# --- Datasets of driftcorrect that share only a few sites seen many times ---
+
+"""
+Whether `shift` brings more sites of the dataset `sd` onto the others, `ref`, than chance does, beyond doubt, over all sites:
+a quick test on about 2000 localizations of `sd` that ordinary data pass, without counting the sites of `ref`. As expected by
+chance counts twice the number beside the shift and 3 more, or the number if each localization of `ref` were a site, if that is less.
+"""
+function _shown(ref::SMLD, sd::SMLD, tree, shift::Vector{Float64})
+    n = length(sd.emitters)
+    some = 1:max(1, n ÷ 2000):n
+    need = falses(n)
+    need[some] .= true
+    w = _occupancy_weights(sd, need; sep = 2 * _CC_VERIFY_RADIUS)[some]
+    cells = _cells(ref, sd, length(shift))
+    s = _Sites(ref, tree, filter_emitters(sd, collect(some)), w, 0.0, 2^length(shift) * cells)
+    beside = _beside(s, shift)
+    expected = max(beside, min(2 * beside + 3, length(ref.emitters) * sum(w) / cells))
+    return _log_shifts(s.places, _matched(s, shift), expected) < _SURE
+end
+
+"""
+    _shift_on_sites(ref, sd, tree, kept, maxn; also = []) -> shift
+
+The shift of the dataset `sd` onto the others, `ref` (`tree`): `kept`, which the overlap of all localizations chose, unless
+chance explains what it brings together and the sites seen many times show a shift beyond doubt. That is so where the
+molecules of one dataset do not return in another and a few beads do: more molecules than beads meet by chance under some shift.
+Then the shift is found and refined as in `align_smld` (`_align_seed`, `_refine_on`; without the fit where `maxn` is
+0), from the cross-correlations and the shifts `also`.
+"""
+function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn::Int; also = Vector{Float64}[])
+    _shown(ref, sd, tree, kept) && return kept
+    n_dims = length(kept)
+    sites = _shared_sites(ref, sd, _site_weights(ref), n_dims)
+    (chance, _) = _chance(sites[1:1], kept)
+    chance < _SURE && return kept
+    seed = _align_seed(ref, sd, sites, 0.05; limit = _CC_MAX_SHIFT, also)
+    seed.k > 1 && seed.chance < min(_SURE, 2 * chance) || return kept
+    return maxn == 0 ? seed.shift : _refine_on(sites[seed.k], seed.shift, maxn)
+end
+
+"""
+Warn where chance explains what the shift of a dataset of the corrected data brings together with the other datasets:
+nothing in the data then shows that the shift is right. Datasets that have been `warned` about already are left out. The limit is one shift as good by chance (`_chance` over 0). In simulated
+movies in which one molecule in ten returned, right shifts came out between -6 and 0, and wrong ones where nothing returned
+at 4 and more; only clusters that lay elsewhere in each dataset came below.
+"""
+function _warn_apart(smld::SMLD, warned::Vector{Bool})
+    n_dims = nDims(smld)
+    here = sort!(unique(e.dataset for e in smld.emitters))
+    length(here) < 2 && return
+    doubt = falses(length(here))
+    Threads.@threads for i in eachindex(here)
+        warned[here[i]] && continue
+        sd = filter_by_dataset(smld, here[i])
+        ref = filter_by_dataset(smld, here[here .!= here[i]])
+        tree = _coord_tree(ref, n_dims)
+        _shown(ref, sd, tree, zeros(n_dims)) && continue
+        doubt[i] = first(_chance(_shared_sites(ref, sd, _site_weights(ref), n_dims), zeros(n_dims))) > 0
+    end
+    any(doubt) || return
+    @warn("SMLMDriftCorrection: $(count(doubt)) of $(length(here)) datasets (the first: dataset $(here[findfirst(doubt)])) bring no more of " *
+          "their sites within $(round(Int, 1000 * _CC_VERIFY_RADIUS)) nm of the other datasets than chance does: their shifts can be wrong by " *
+          "micrometers. Their molecules hardly return in the other datasets, or the stage was somewhere else")
+    return
+end
+
+"""
 Warn about the shift `kept` for `smlds[i]`: that a cross-correlation shift was not applied because a component is over
 5 μm, where that one exceeds chance more (`seed.far`); else what `_warn_doubt` finds.
 """
@@ -446,16 +537,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             continue
         end
 
-        # The fit sees the sites that show the shift: among thousands of molecules that each SMLD has of its own,
-        # a few beads would not decide it.
-        # Penalize departures from the CC seed; the overlap arbiter guards the basin.
-        # Same pattern as findinter! regularization.
-        # λ chosen so that a 0.5 μm deviation from CC adds ~0.25 to cost,
-        # which is significant relative to typical entropy differences (~0.1-1.0).
-        (; ref, tree, sd) = sites[seed.k]
-        q = _shift_sum(_coordinates(sd.emitters, ndims_ref)..., _coordinates(ref.emitters, ndims_ref)..., config.maxn)
-        refined = vec(fit_drift(q, Matrix(θ_cc'), [Pull(1.0, [1.0], θ_cc)]))
-        shifts[i] = _align_choose(sd, refined, θ_cc, tree, ndims_ref, θ -> _shift_cost(q, θ))
+        shifts[i] = _refine_on(sites[seed.k], θ_cc, config.maxn)
         _warn_kept(i, sites, seed, shifts[i])
     end
 end
