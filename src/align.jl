@@ -588,7 +588,8 @@ end
 Warn where chance explains what the shift of a dataset of the corrected data brings together with the other datasets:
 nothing in the data then shows that the shift is right. Datasets that have been `warned` about already are left out. The limit is one shift as good by chance (`_chance` over 0). In simulated
 movies in which one molecule in ten returned, right shifts came out between -6 and 0, and wrong ones where nothing returned
-at 4 and more; only clusters that lay elsewhere in each dataset came below.
+at 4 and more; only clusters that lay elsewhere in each dataset came below. Precise localizations (`_precise_sites`) lift the
+doubt only beyond doubt, as they have to in `_shift_on_sites`: right shifts came out at -9 and less there, wrong ones at -5 and more.
 """
 function _warn_apart(smld::SMLD, warned::Vector{Bool}, intra = nothing)
     n_dims = nDims(smld)
@@ -602,7 +603,7 @@ function _warn_apart(smld::SMLD, warned::Vector{Bool}, intra = nothing)
         tree = _coord_tree(ref, n_dims)
         _shown(ref, sd, tree, zeros(n_dims)) && continue
         first(_chance(_shared_sites(ref, sd, _site_weights(ref), n_dims), zeros(n_dims))) > 0 || continue
-        doubt[i] = first(_chance(_precise_sites(ref, sd, n_dims; intra), zeros(n_dims))) > 0
+        doubt[i] = first(_chance(_precise_sites(ref, sd, n_dims; intra), zeros(n_dims))) > _SURE
     end
     any(doubt) || return
     @warn("SMLMDriftCorrection: $(count(doubt)) of $(length(here)) datasets (the first: dataset $(here[findfirst(doubt)])) bring no more of " *
