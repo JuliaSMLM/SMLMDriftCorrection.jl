@@ -65,7 +65,8 @@ chance, from the rest of the corrected data: the drift is not one the fitted pol
 or the stage jumped. A long movie then needs chunks (`dataset_mode=:continuous` with
 `chunk_frames` or `n_chunks`). Another warning is logged for what this check cannot judge: a
 dataset or chunk with fewer than 200 localizations, and a slice too few of whose molecules are seen
-again in the rest.
+again in the rest. A third names registered datasets whose shift brings no more sites onto the other
+datasets than chance does.
 
 # Errors
 Data without a single usable uncertainty throw an `ArgumentError`, except with `quality=:fft`,
@@ -235,13 +236,14 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     skip_init = warm_start !== nothing
 
     # Dispatch to appropriate quality tier (using ROI-subsampled data for estimation)
+    warned = fill(false, smld_work.n_datasets)          # datasets named in a warning about their shift
     if quality == :fft
-        result = _driftcorrect_fft!(driftmodel, smld_estimation, dataset_mode, verbose)
+        result = _driftcorrect_fft!(driftmodel, smld_estimation, dataset_mode, verbose; warned)
     elseif quality == :singlepass
-        result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init)
+        result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init, warned)
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
-                                          max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init)
+                                          max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
     end
 
     # (Registered inter alignment is now CC-primary inside the tier — cross-correlation
@@ -270,6 +272,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, quality)
+    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -417,6 +420,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, :iterative)
+    dataset_mode == :registered && _warn_apart(smld_judged, warned)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -454,7 +458,8 @@ Two-pass approach:
 2. Second pass: align each dataset to all others (refinement)
 Each CC is computed on bin-count-capped histograms (`maxcount=_CC_MAXCOUNT`) to limit
 how much any heavily populated bin counts, so a single bright spot no longer captures
-the peak (an aggregate spread over many bins still can), and each CC shift (and the
+the peak (an aggregate spread over many bins still can); where chance explains the shift found so and a few
+beads show another, that one is taken (`_shift_on_sites`). Each CC shift (and the
 pass-3 outlier re-alignment) replaces the incumbent unless the incumbent overlaps the
 reference strictly better
 (`_accept_if_better_overlap!`; ties go to the CC). As in registered mode, a CC with a
@@ -464,7 +469,8 @@ collection failure (the stage moved between acquisitions; `_warn_dropped_cc!`).
 `dataset_mode` is not read by this tier, so the same warning rule applies with `:continuous`.
 """
 function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
-                            dataset_mode::Symbol, verbose::Int)
+                            dataset_mode::Symbol, verbose::Int;
+                            warned::Vector{Bool}=fill(false, smld_in.n_datasets))
     if verbose > 0
         @info("SMLMDriftCorrection: FFT mode - two-pass cross-correlation alignment")
     end
@@ -513,6 +519,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
         else
             _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree_ref, n_dims)
         end
+        model.inter[nn].dm .= _shift_on_sites(smld_ref, smld_n, tree_ref, Float64.(model.inter[nn].dm), 0)
     end
 
     if verbose > 0
@@ -551,13 +558,15 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
             copy(smld.metadata)
         )
 
+        inc = Float64.(model.inter[nn].dm)
+        tree = _coord_tree(smld_merged, n_dims)
         cc_shift = findshift(smld_merged, smld_n; histbinsize=0.05, maxcount=_CC_MAXCOUNT)
         if _cc_too_far(cc_shift)
             dropped[nn] = Float64.(cc_shift[1:n_dims])
         else
-            _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n,
-                                       _coord_tree(smld_merged, n_dims), n_dims)
+            _accept_if_better_overlap!(model.inter[nn].dm, cc_shift, smld_n, tree, n_dims)
         end
+        model.inter[nn].dm .= _shift_on_sites(smld_merged, smld_n, tree, Float64.(model.inter[nn].dm), 0; also = [inc])
     end
 
     if verbose > 0
@@ -612,7 +621,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
 
     # the helper applies the model's intra polynomials itself: pass the input, not `smld`, which
     # they have already corrected
-    _warn_dropped_cc!(model, smld_in, dropped, fill(false, n_datasets))
+    _warn_dropped_cc!(model, smld_in, dropped, warned)
 
     return (iterations=0, converged=true, history=Float64[])
 end
@@ -718,14 +727,14 @@ function _driftcorrect_iterative!(model::LegendrePolynomial, smld::SMLD,
                                    dataset_mode::Symbol, maxn::Int,
                                    max_iterations::Int, convergence_tol::Float64,
                                    verbose::Int, shift_scale::Float64=1.0;
-                                   skip_init::Bool=false)
+                                   skip_init::Bool=false,
+                                   warned::Vector{Bool}=fill(false, smld.n_datasets))
     if verbose > 0
         @info("SMLMDriftCorrection: iterative mode (max_iterations=$max_iterations, tol=$convergence_tol)")
     end
 
     # First run singlepass to initialize (preserves warm start when skip_init=true)
     # one stage-move warning per dataset across the singlepass init, iterations and retries
-    warned = fill(false, smld.n_datasets)
     _driftcorrect_singlepass!(model, smld, dataset_mode, maxn, verbose, shift_scale;
                               skip_init=skip_init, warned=warned)
 
@@ -1287,7 +1296,8 @@ entropy-refine from that seed (`findinter!`), then arbitrate {refined, CC, incum
 (`_arbitrate`): the largest occupancy (`_occupancy`: inliers, a site localized many times
 counted once, by inverse local density weights) picks the basin, ties keeping the refined shift, and among
 the candidates within `_CC_VERIFY_RADIUS` of that winner that it does not lead significantly at the
-site level, the lowest entropy cost (the refine's objective) is kept; equal costs keep the incumbent. The overlap arbiter is
+site level, the lowest entropy cost (the refine's objective) is kept; equal costs keep the incumbent. Where chance
+explains what the kept shift brings together, a shift that a few beads show replaces it (`_shift_on_sites`). The overlap arbiter is
 required because the merged-cloud entropy is only ~1/N sensitive to one dataset, so
 neither a wrong CC peak nor a refine that drifted to a wrong local minimum shows up
 in the entropy value. A raw-count histogram CC can be captured by a hot spot (a
@@ -1345,9 +1355,10 @@ function _cc_primary_inter!(model::LegendrePolynomial, smld::SMLD, maxn::Int;
                 cc = findshift(ds1, sd; histbinsize=0.05, maxcount=_CC_MAXCOUNT)
                 if _cc_too_far(cc)
                     dropped[d] = Float64.(cc[1:n_dims])
-                    continue
+                else
+                    _accept_if_better_overlap!(model.inter[d].dm, cc, sd, tree1, n_dims)
                 end
-                _accept_if_better_overlap!(model.inter[d].dm, cc, sd, tree1, n_dims)
+                model.inter[d].dm .= _shift_on_sites(ds1, sd, tree1, Float64.(model.inter[d].dm), maxn)
             end
         end
     end
@@ -1394,6 +1405,7 @@ function _cc_primary_inter!(model::LegendrePolynomial, smld::SMLD, maxn::Int;
             best = _arbitrate(refined, in_ref, cc_v, in_cc, inc, in_inc;
                               score = f -> _occupancy(w, f), w = w,
                               cost = _arbiter_cost(model, smld, snap, d, others, maxn))
+            best = _shift_on_sites(ref, sd, tree, Float64.(best), maxn; also = [Float64.(inc)])
             step = best .- inc
             model.inter[d].dm .= sqrt(sum(abs2, step)) < _CC_VERIFY_RADIUS ? inc .+ damp .* step : best
         end

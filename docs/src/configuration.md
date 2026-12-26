@@ -116,6 +116,8 @@ A warning names the worst slice when its shift is over 15 nm and over twice the 
 
 Partners are looked for within 1 μm along x and y. A slice's shift is that of its larger part, so a jump near the edge of a slice can go unseen. A dataset or chunk with fewer than 200 localizations gives no slice, and a second warning says so: a drift fitted to so few can be wrong by micrometers without another sign. A slice counts as shifted by more than 50 nm only where that shift explains the data clearly better than no shift does. Where molecules seldom return, a few pairs of neighbors can otherwise look like a shift after a right correction. Slices for which the data cannot tell are named in a warning of their own: too few of their molecules are seen again, or they lie farther off. The correction can then be right or wrong. `slice_error` is `NaN` where the data give no two slices, or fewer than half of them find partners. With `quality=:fft`, which corrects no drift within a dataset, the warning says that instead. In 3D the check covers x and y, not z.
 
+Registered datasets get a check of their shifts too: a warning says when a dataset brings no more of its sites within 30 nm of the other datasets than chance does. Its molecules then hardly return in the others and no shared beads were found, so nothing in the data shows that its shift is right.
+
 ### Drift Trajectory
 
 Extract the fitted drift model for plotting:
