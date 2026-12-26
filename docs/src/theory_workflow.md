@@ -86,7 +86,7 @@ A failed CC stops the run. A cross-correlation that fails in the FFT logs an `@e
 
 ### Continuous (Single Polynomial)
 
-For short acquisitions (fewer than ~4000 frames), drift is modeled as a single polynomial over the entire dataset:
+For short acquisitions (fewer than ~2500 frames), drift is modeled as a single polynomial over the entire dataset:
 
 ```julia
 config = DriftConfig(dataset_mode=:continuous, degree=3)

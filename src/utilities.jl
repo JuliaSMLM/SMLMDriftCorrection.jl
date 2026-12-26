@@ -41,7 +41,6 @@ Where no localization has such uncertainties, a fit that can do without them
 """
 function _usable(smld::SMLD; uncertainties::Bool = true, name::String = "")
     emitters = smld.emitters
-    isempty(emitters) && return trues(0)
     is_3d = nDims(smld) == 3
     placed(e) = isfinite(e.x) && isfinite(e.y) && (!is_3d || isfinite(e.z))
     usable = BitVector(placed(e) && _known(e, is_3d) for e in emitters)

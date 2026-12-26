@@ -44,7 +44,7 @@ Localizations with a position or uncertainty that is not finite, or an uncertain
 them, and they are corrected like the others.
 
 # Quality Tiers
-- `:fft`: Fast cross-correlation only (~10x faster, less accurate)
+- `:fft`: Fast cross-correlation only (about 2 to 4 times faster than `:singlepass`; no drift within a dataset)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
 - `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
 

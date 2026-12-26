@@ -82,6 +82,7 @@ end
     (_, moving) = drifting(4; ndatasets = 2, nframes = 1000)
     none = spoiled(moving, 1:length(moving.emitters); σ_x = 0.0, σ_y = 0.0)       # true positions of a simulation
     @test_throws ArgumentError driftcorrect(none)
+    @test_throws r"none of the 0 localizations" driftcorrect(filter_emitters(moving, Int[]))
     # cross-correlation alone reads none
     (_, by_fft) = with_logger(() -> driftcorrect(none; quality = :fft), NullLogger())
     (_, known) = with_logger(() -> driftcorrect(moving; quality = :fft), NullLogger())

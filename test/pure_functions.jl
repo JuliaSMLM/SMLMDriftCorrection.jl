@@ -1,4 +1,4 @@
-# Single-function units: frame normalization, Legendre evaluation, chunk parameters, rebuild gating, applydrift/correctdrift round trip.
+# Single-function units: frame normalization, Legendre evaluation, chunk parameters, applydrift/correctdrift round trip.
 using Test, SMLMDriftCorrection, SMLMSim, Random
 
 const DC = SMLMDriftCorrection
