@@ -401,6 +401,109 @@ function _warn_doubt(i::Int, shift::Vector{Float64}, chance::Float64)
     return
 end
 
+# --- Beads in data whose blinks were joined over frames: one localization each, far more precise than a molecule's ---
+
+"Most pairs of precise localizations that `_precise_shift` compares: beads are few."
+const _MOST_PAIRS = 250_000
+
+"""
+How many usual localizations of `smld` each one is worth: the median variance over its own. Where the localizations of a
+blink are joined over frames (SMLMFrameConnection), a bead that is always on is a single one, worth as many as the frames
+it was joined from, and more if it is brighter than a molecule. Zeros where uncertainties are missing.
+"""
+function _worth(smld::SMLD)
+    all(e -> _known(e, false), smld.emitters) || return zeros(length(smld.emitters))
+    variances = [abs2(Float64(e.σ_x)) + abs2(Float64(e.σ_y)) for e in smld.emitters]
+    return median(variances) ./ variances
+end
+
+"""
+The localizations `keep` of `smld`, whose drift within datasets `intra` has been taken off (`nothing`: there was none), with
+the drift of all their frames taken off instead of that of one: a joined localization has the mean position of its frames and
+the number of the first. It is taken to last as many frames as it is worth, or to the end of its dataset.
+"""
+function _whole_span(smld::SMLD, keep::Vector{Int}, worth::Vector{Float64}, intra)
+    some = deepcopy(filter_emitters(smld, keep))
+    intra === nothing && return some
+    for (e, frames) in zip(some.emitters, worth[keep])
+        drift = intra[e.dataset]
+        last = max(e.frame, floor(Int, min(e.frame + frames - 1, _frame_count(drift))))
+        span = unique(round.(Int, range(e.frame, last; length = 20)))
+        back = evaluate_drift(drift, e.frame) .- mean(evaluate_drift(drift, frame) for frame in span)
+        e.x += back[1]
+        e.y += back[2]
+        length(back) == 3 && (e.z += back[3])
+    end
+    return some
+end
+
+"""
+Sites of `ref` and `sd` as `_shared_sites` gives them, of the localizations worth more than each number of `_SEEN_OVER` but
+the first (`_worth`), where they are few enough to be beads. `intra`: the drift within datasets that has been taken off.
+"""
+function _precise_sites(ref::SMLD, sd::SMLD, n_dims::Int; intra = nothing)
+    (worth_ref, worth_sd) = (_worth(ref), _worth(sd))
+    cells = _cells(ref, sd, n_dims)
+    sites = _Sites[]
+    for worth in _SEEN_OVER[2:end]
+        (in_ref, in_sd) = (findall(>(worth), worth_ref), findall(>(worth), worth_sd))
+        (isempty(in_ref) || isempty(in_sd)) && break
+        length(in_ref) * length(in_sd) > _MOST_PAIRS && continue
+        !isempty(sites) && length(in_ref) == length(last(sites).ref.emitters) && length(in_sd) == length(last(sites).w) && continue    # the same ones
+        (a, b) = (_whole_span(ref, in_ref, worth_ref, intra), _whole_span(sd, in_sd, worth_sd, intra))
+        w = _site_weights(b)
+        push!(sites, _Sites(a, _coord_tree(a, n_dims), b, w, sum(_site_weights(a)) * sum(w) / cells, 2^n_dims * cells))
+    end
+    return sites
+end
+
+"""
+    _precise_shift(sites, n_dims; limit = Inf) -> (; shift, chance)
+
+The shift that brings the precise localizations of `_precise_sites` together, and what `_chance` returns for it (`Inf` where
+there are none). A histogram would spread the few that match over several bins, so all differences between one of the SMLD
+and one of the reference are compared: the shift is the mean of those within `_CC_VERIFY_RADIUS` of the place where most lie.
+"""
+function _precise_shift(sites::Vector{_Sites}, n_dims::Int; limit::Real = Inf)
+    found = (; shift = zeros(n_dims), chance = Inf)
+    for s in sites
+        differences = [collect(Float64, a .- b) for a in _places(s.sd, n_dims) for b in _places(s.ref, n_dims)]
+        filter!(d -> maximum(abs, d) <= limit, differences)
+        isempty(differences) && continue
+        d = reduce(hcat, differences)
+        tree = KDTree(d; leafsize = 10)
+        near = inrangecount(tree, d, _CC_VERIFY_RADIUS)
+        for _ in 1:5                                        # the five places where most lie: a site seen several times counts once in `_chance`
+            i = argmax(near)
+            near[i] == 0 && break
+            shift = d[:, i]
+            for _ in 1:3
+                shift = vec(mean(d[:, inrange(tree, shift, _CC_VERIFY_RADIUS)]; dims = 2))
+            end
+            near[inrange(tree, d[:, i], 2 * _CC_VERIFY_RADIUS)] .= 0
+            maximum(abs, shift) <= limit || continue
+            (chance, _) = _chance(_Sites[s], shift)
+            chance < found.chance && (found = (; shift, chance))
+        end
+    end
+    return found
+end
+
+"Coordinates of the localizations, as tuples."
+_places(smld::SMLD, n_dims::Int) = n_dims == 2 ? [(e.x, e.y) for e in smld.emitters] : [(e.x, e.y, e.z) for e in smld.emitters]
+
+"""
+`sites` and `seed` (`_shared_sites`, `_align_seed`), or, where chance may explain that shift and precise localizations show
+another, that one: `k = 0` then says that it is not to be fitted further.
+"""
+function _or_precise(ref::SMLD, sd::SMLD, n_dims::Int, sites, seed; limit::Real = Inf)
+    seed.chance < _SURE && return sites, seed
+    precise = _precise_sites(ref, sd, n_dims)
+    (shift, chance) = _precise_shift(precise, n_dims; limit)
+    chance < min(_DOUBT, 2 * seed.chance) || return sites, seed
+    return vcat(sites, precise), (; shift, chance, k = 0, seed.far)
+end
+
 # --- FFT method: cross-correlation only ---
 
 function _align_fft!(shifts, smlds, ndims_ref, config)
@@ -408,7 +511,7 @@ function _align_fft!(shifts, smlds, ndims_ref, config)
     w_ref = _site_weights(smlds[1])
     Threads.@threads for i in 2:N
         sites = _shared_sites(smlds[1], smlds[i], w_ref, ndims_ref)
-        seed = _align_seed(smlds[1], smlds[i], sites, config.histbinsize)
+        (_, seed) = _or_precise(smlds[1], smlds[i], ndims_ref, sites, _align_seed(smlds[1], smlds[i], sites, config.histbinsize))
         shifts[i] = seed.shift
         _warn_doubt(i, seed.shift, seed.chance)
     end
@@ -459,23 +562,26 @@ function _shown(ref::SMLD, sd::SMLD, tree, shift::Vector{Float64})
 end
 
 """
-    _shift_on_sites(ref, sd, tree, kept, maxn; also = []) -> shift
+    _shift_on_sites(ref, sd, tree, kept, maxn; also = [], intra = nothing) -> shift
 
 The shift of the dataset `sd` onto the others, `ref` (`tree`): `kept`, which the overlap of all localizations chose, unless
 chance explains what it brings together and the sites seen many times show a shift beyond doubt. That is so where the
 molecules of one dataset do not return in another and a few beads do: more molecules than beads meet by chance under some shift.
 Then the shift is found and refined as in `align_smld` (`_align_seed`, `_refine_on`; without the fit where `maxn` is
-0), from the cross-correlations and the shifts `also`.
+0), from the cross-correlations and the shifts `also`. Where blinks were joined over frames, a bead is not seen many times but
+is precise: then the shift is that of `_precise_shift`, with `intra` the drift within datasets that was taken off.
 """
-function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn::Int; also = Vector{Float64}[])
+function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn::Int; also = Vector{Float64}[], intra = nothing)
     _shown(ref, sd, tree, kept) && return kept
     n_dims = length(kept)
     sites = _shared_sites(ref, sd, _site_weights(ref), n_dims)
     (chance, _) = _chance(sites[1:1], kept)
     chance < _SURE && return kept
     seed = _align_seed(ref, sd, sites, 0.05; limit = _CC_MAX_SHIFT, also)
-    seed.k > 1 && seed.chance < min(_SURE, 2 * chance) || return kept
-    return maxn == 0 ? seed.shift : _refine_on(sites[seed.k], seed.shift, maxn)
+    beyond_doubt = min(_SURE, 2 * chance)
+    seed.k > 1 && seed.chance < beyond_doubt && return maxn == 0 ? seed.shift : _refine_on(sites[seed.k], seed.shift, maxn)
+    precise = _precise_shift(_precise_sites(ref, sd, n_dims; intra), n_dims; limit = _CC_MAX_SHIFT)
+    return precise.chance < beyond_doubt ? precise.shift : kept
 end
 
 """
@@ -484,7 +590,7 @@ nothing in the data then shows that the shift is right. Datasets that have been 
 movies in which one molecule in ten returned, right shifts came out between -6 and 0, and wrong ones where nothing returned
 at 4 and more; only clusters that lay elsewhere in each dataset came below.
 """
-function _warn_apart(smld::SMLD, warned::Vector{Bool})
+function _warn_apart(smld::SMLD, warned::Vector{Bool}, intra = nothing)
     n_dims = nDims(smld)
     here = sort!(unique(e.dataset for e in smld.emitters))
     length(here) < 2 && return
@@ -495,7 +601,8 @@ function _warn_apart(smld::SMLD, warned::Vector{Bool})
         ref = filter_by_dataset(smld, here[here .!= here[i]])
         tree = _coord_tree(ref, n_dims)
         _shown(ref, sd, tree, zeros(n_dims)) && continue
-        doubt[i] = first(_chance(_shared_sites(ref, sd, _site_weights(ref), n_dims), zeros(n_dims))) > 0
+        first(_chance(_shared_sites(ref, sd, _site_weights(ref), n_dims), zeros(n_dims))) > 0 || continue
+        doubt[i] = first(_chance(_precise_sites(ref, sd, n_dims; intra), zeros(n_dims))) > 0
     end
     any(doubt) || return
     @warn("SMLMDriftCorrection: $(count(doubt)) of $(length(here)) datasets (the first: dataset $(here[findfirst(doubt)])) bring no more of " *
@@ -526,6 +633,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         # CC initial guess
         sites = _shared_sites(smlds[1], smlds[i], w_ref, ndims_ref)
         seed = _align_seed(smlds[1], smlds[i], sites, config.histbinsize; limit=_CC_MAX_SHIFT)
+        (sites, seed) = _or_precise(smlds[1], smlds[i], ndims_ref, sites, seed; limit=_CC_MAX_SHIFT)
         θ_cc = seed.shift
 
         # Of an SMLD, all localizations left have uncertainties or none has (`_usable`)
@@ -537,7 +645,7 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
             continue
         end
 
-        shifts[i] = _refine_on(sites[seed.k], θ_cc, config.maxn)
+        shifts[i] = seed.k == 0 ? θ_cc : _refine_on(sites[seed.k], θ_cc, config.maxn)
         _warn_kept(i, sites, seed, shifts[i])
     end
 end
