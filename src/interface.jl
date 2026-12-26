@@ -236,13 +236,14 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     skip_init = warm_start !== nothing
 
     # Dispatch to appropriate quality tier (using ROI-subsampled data for estimation)
+    warned = fill(false, smld_work.n_datasets)          # datasets named in a warning about their shift
     if quality == :fft
-        result = _driftcorrect_fft!(driftmodel, smld_estimation, dataset_mode, verbose)
+        result = _driftcorrect_fft!(driftmodel, smld_estimation, dataset_mode, verbose; warned)
     elseif quality == :singlepass
-        result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init)
+        result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init, warned)
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
-                                          max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init)
+                                          max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
     end
 
     # (Registered inter alignment is now CC-primary inside the tier — cross-correlation
@@ -271,7 +272,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, quality)
-    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged)
+    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -419,7 +420,7 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, :iterative)
-    dataset_mode == :registered && _warn_apart(smld_judged)
+    dataset_mode == :registered && _warn_apart(smld_judged, warned)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -468,7 +469,8 @@ collection failure (the stage moved between acquisitions; `_warn_dropped_cc!`).
 `dataset_mode` is not read by this tier, so the same warning rule applies with `:continuous`.
 """
 function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
-                            dataset_mode::Symbol, verbose::Int)
+                            dataset_mode::Symbol, verbose::Int;
+                            warned::Vector{Bool}=fill(false, smld_in.n_datasets))
     if verbose > 0
         @info("SMLMDriftCorrection: FFT mode - two-pass cross-correlation alignment")
     end
@@ -619,7 +621,7 @@ function _driftcorrect_fft!(model::LegendrePolynomial, smld_in::SMLD,
 
     # the helper applies the model's intra polynomials itself: pass the input, not `smld`, which
     # they have already corrected
-    _warn_dropped_cc!(model, smld_in, dropped, fill(false, n_datasets))
+    _warn_dropped_cc!(model, smld_in, dropped, warned)
 
     return (iterations=0, converged=true, history=Float64[])
 end
@@ -725,14 +727,14 @@ function _driftcorrect_iterative!(model::LegendrePolynomial, smld::SMLD,
                                    dataset_mode::Symbol, maxn::Int,
                                    max_iterations::Int, convergence_tol::Float64,
                                    verbose::Int, shift_scale::Float64=1.0;
-                                   skip_init::Bool=false)
+                                   skip_init::Bool=false,
+                                   warned::Vector{Bool}=fill(false, smld.n_datasets))
     if verbose > 0
         @info("SMLMDriftCorrection: iterative mode (max_iterations=$max_iterations, tol=$convergence_tol)")
     end
 
     # First run singlepass to initialize (preserves warm start when skip_init=true)
     # one stage-move warning per dataset across the singlepass init, iterations and retries
-    warned = fill(false, smld.n_datasets)
     _driftcorrect_singlepass!(model, smld, dataset_mode, maxn, verbose, shift_scale;
                               skip_init=skip_init, warned=warned)
 

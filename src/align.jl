@@ -448,8 +448,8 @@ end
     _shift_on_sites(ref, sd, tree, kept, maxn; also = []) -> shift
 
 The shift of the dataset `sd` onto the others, `ref` (`tree`): `kept`, which the overlap of all localizations chose, unless
-chance explains what it brings together and other sites show a shift beyond doubt. That is so where the molecules of one
-dataset do not return in another and a few beads do: more molecules than beads meet by chance under some shift.
+chance explains what it brings together and the sites seen many times show a shift beyond doubt. That is so where the
+molecules of one dataset do not return in another and a few beads do: more molecules than beads meet by chance under some shift.
 Then the shift is found and refined as in `align_smld` (`_align_seed`, `_refine_on`; without the fit where `maxn` is
 0), from the cross-correlations and the shifts `also`.
 """
@@ -460,22 +460,23 @@ function _shift_on_sites(ref::SMLD, sd::SMLD, tree, kept::Vector{Float64}, maxn:
     (chance, _) = _chance(sites[1:1], kept)
     chance < _SURE && return kept
     seed = _align_seed(ref, sd, sites, 0.05; limit = _CC_MAX_SHIFT, also)
-    seed.chance < min(_SURE, 2 * chance) || return kept
+    seed.k > 1 && seed.chance < min(_SURE, 2 * chance) || return kept
     return maxn == 0 ? seed.shift : _refine_on(sites[seed.k], seed.shift, maxn)
 end
 
 """
 Warn where chance explains what the shift of a dataset of the corrected data brings together with the other datasets:
-nothing in the data then shows that the shift is right. The limit is one shift as good by chance (`_chance` over 0). In simulated
+nothing in the data then shows that the shift is right. Datasets that have been `warned` about already are left out. The limit is one shift as good by chance (`_chance` over 0). In simulated
 movies in which one molecule in ten returned, right shifts came out between -6 and 0, and wrong ones where nothing returned
 at 4 and more; only clusters that lay elsewhere in each dataset came below.
 """
-function _warn_apart(smld::SMLD)
+function _warn_apart(smld::SMLD, warned::Vector{Bool})
     n_dims = nDims(smld)
     here = sort!(unique(e.dataset for e in smld.emitters))
     length(here) < 2 && return
     doubt = falses(length(here))
     Threads.@threads for i in eachindex(here)
+        warned[here[i]] && continue
         sd = filter_by_dataset(smld, here[i])
         ref = filter_by_dataset(smld, here[here .!= here[i]])
         tree = _coord_tree(ref, n_dims)
