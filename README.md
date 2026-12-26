@@ -122,7 +122,7 @@ config = AlignConfig(method=:entropy, maxn=100, histbinsize=0.05)
 | `histbinsize` | `0.05` | Histogram bin size (μm) for cross-correlation |
 | `verbose` | `0` | Verbosity (0=quiet, 1=info) |
 
-Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Shift alignment is threaded across datasets. The entropy method uses regularization toward the CC result to prevent optimizer divergence. A warning says when the shift puts fewer than 5 sites on the reference, or when another shift is about as good. See the [`align_smld` API reference](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/api/#SMLMDriftCorrection.align_smld) for affine requirements.
+Shift alignment works on both 2D and 3D data; `transform=:affine` is 2D only. Shift alignment is threaded across datasets. The entropy method uses regularization toward the CC result to prevent optimizer divergence. The channels may share many molecules, or only a few fiducial beads (two or more). A warning says when chance alone explains the sites that the shift brings together. See the [`align_smld` API reference](https://juliasmlm.github.io/SMLMDriftCorrection.jl/stable/api/#SMLMDriftCorrection.align_smld) for affine requirements.
 
 | Alignment output | Description |
 |------------------|-------------|

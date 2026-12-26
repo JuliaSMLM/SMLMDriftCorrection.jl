@@ -224,7 +224,8 @@ function _warn_slices(check, quality::Symbol)
     why = quality == :fft ?
         "quality=:fft corrects no drift within a dataset; use :singlepass or :iterative for that" :
         "The drift is not one the fitted polynomials follow, or the stage jumped. Fit one long movie in " *
-        "chunks, or in shorter ones (dataset_mode=:continuous with chunk_frames or n_chunks); split the data at a jump"
+        "chunks, or in shorter ones (dataset_mode=:continuous with chunk_frames or n_chunks); split the data at a jump. " *
+        "In a sample of clusters whose molecules seldom return, a shift of this size can also be chance"
     @warn("SMLMDriftCorrection: after the correction, $(length(off)) of $(length(check.slices)) time slices lie " *
           "more than $(nm(limit)) nm from the rest of the data. The worst is dataset $(worst.dataset), frames $(worst.frames): " *
           "$(nm(check.largest)) nm ($(known ? "by chance: $(nm(check.chance)) nm" : "too few molecules return to tell what arises by chance")). " *
