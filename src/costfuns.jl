@@ -1,45 +1,83 @@
-"""
-Cost functions for drift correction optimization.
-Uses entropy-based cost with adaptive KDTree neighbor rebuilding.
-"""
+# The entropy cost the fits minimize, with its exact derivatives, and the minimizer.
+#
+# Every fit moves the localizations of one dataset by a drift that is linear in its parameters: on
+# each axis d, x_i(θ) = x_i - Σ_b Φ_bi θ_bd. Within a dataset the Φ_bi are the Legendre polynomials
+# at the localization's frame; for the shift of a whole dataset there is one Φ, equal to 1. The
+# localizations of other datasets stay where they are: their Φ is 0. One sum serves all fits.
 
-# ============================================================================
-# Adaptive Neighbor State for efficient optimization
-# ============================================================================
+"Drift change (μm) since the neighbors were found above which a fit finds them again."
+const _REBUILD_THRESHOLD = 0.1
+
+"Length (μm) of the last step below which a fit has converged."
+const _FIT_STEP_TOL = 1.0e-6
 
 """
-    NeighborState
+    NeighborSum(x, σ, Φ, maxn; own, x_ref, σ_ref, Φ_test)
 
-Mutable state for adaptive neighbor-based cost functions.
-Tracks neighbor indices and triggers rebuilds when drift changes significantly.
-
-Instead of rebuilding KDTree every iteration (O(N log N)), we:
-1. Build neighbors once from initial coordinates
-2. Only rebuild when total drift magnitude changes by more than threshold
-3. Compute divergences only between fixed neighbor pairs (O(N × k))
+The localizations of a fit and the neighbors its cost sums over. `x` and `σ` (axes × localizations)
+and `Φ` (parameters per axis × localizations) describe the dataset being fitted, `x_ref` and `σ_ref`
+the localizations that stay. Each localization of the dataset has its `maxn` nearest others from both
+as neighbors, found by `find_neighbors!` and kept until it is called again, so a minimization sees
+one fixed function. `own` adds each localization's own term (see `_logsumexp_self`). `Φ_test` holds
+the Φ at the frames where `moved` compares two drifts.
 """
-mutable struct NeighborState{T<:Real}
-    neighbor_indices::Matrix{Int}           # k × N matrix of neighbor indices
-    last_drift_vecs::Matrix{T}              # ndims × n_test_frames drift vectors at last rebuild
-    rebuild_threshold::T                    # |drift-vector delta| that triggers rebuild (μm)
-    rebuild_count::Int                      # number of rebuilds (for diagnostics)
-    k::Int                                  # number of neighbors
-    kldiv::Vector{T}                        # pre-allocated divergence buffer (length k)
-    allow_rebuild::Bool                     # when false, cost fun sees a frozen objective
-    current_drift_vecs::Matrix{T}           # scratch buffer for current drift (avoid alloc)
+mutable struct NeighborSum
+    const loc::Matrix{Float64}       # a column per localization, the dataset's first: position, 1/σ², Σ log(1/σ), Φ
+    const x::Matrix{Float64}         # the dataset's positions, no drift taken off
+    const σ::Matrix{Float64}
+    const Φ_test::Matrix{Float64}
+    const own::Bool
+    const neighbors::Matrix{Int32}   # neighbors × the dataset's localizations, columns of `loc`
+    found_at::Matrix{Float64}        # θ (parameters per axis × axes) the neighbors were found at
+    const term::Vector{Float64}      # work space, one entry per neighbor
+    const part::Vector{Float64}
+    const slope::Matrix{Float64}
 end
 
-# Test frames used for drift-vector comparison: start, middle, end.
-const _DRIFT_TEST_FRAMES_N = 3
+function NeighborSum(x::Matrix{Float64}, σ::Matrix{Float64}, Φ::Matrix{Float64}, maxn::Int;
+                     own::Bool, x_ref::Matrix{Float64} = zeros(size(x, 1), 0),
+                     σ_ref::Matrix{Float64} = zeros(size(x, 1), 0),
+                     Φ_test::Matrix{Float64} = ones(size(Φ, 1), 1))
+    (D, n), M, n_ref = size(x), size(Φ, 1), size(x_ref, 2)
+    loc = zeros(2D + 1 + M, n + n_ref)
+    loc[1:D, 1:n] = x
+    loc[1:D, n+1:end] = x_ref
+    loc[2D+2:end, 1:n] = Φ
+    _set_precision!(loc, σ, D, 0)
+    _set_precision!(loc, σ_ref, D, n)
+    k = min(maxn, n + n_ref - 1)
+    return NeighborSum(loc, x, σ, Φ_test, own, Matrix{Int32}(undef, k, n), fill(NaN, M, D),
+                       zeros(k), zeros(k), zeros(k, D))
+end
 
-function NeighborState(N::Int, k::Int, rebuild_threshold::T, ndims::Int = 2) where {T<:Real}
-    neighbor_indices = Matrix{Int}(undef, k, N)
-    kldiv = Vector{T}(undef, k)
-    # last_drift_vecs initialised to +Inf so the first rebuild check always fires
-    # (delta norm = +Inf > threshold).
-    last = fill(typemax(T), ndims, _DRIFT_TEST_FRAMES_N)
-    current = Matrix{T}(undef, ndims, _DRIFT_TEST_FRAMES_N)
-    return NeighborState{T}(neighbor_indices, last, rebuild_threshold, 0, k, kldiv, true, current)
+function _set_precision!(loc::Matrix{Float64}, σ::Matrix{Float64}, D::Int, before::Int, width::Float64 = 0.0)
+    @inbounds for i in axes(σ, 2)
+        c = 0.0
+        for d in 1:D
+            w = 1 / (σ[d, i]^2 + width^2)
+            loc[D+d, before+i] = w
+            c += log(w) / 2
+        end
+        loc[2D+1, before+i] = c
+    end
+    return
+end
+
+"Add `width` (μm) in quadrature to the σ of the dataset's localizations; 0 gives the measured σ."
+widen!(q::NeighborSum, width::Float64) = _set_precision!(q.loc, q.σ, size(q.x, 1), 0, width)
+
+"Take the drift `θ` off the dataset's localizations."
+function _move!(q::NeighborSum, θ::AbstractMatrix{Float64})
+    (; loc, x) = q
+    (D, n), M = size(x), size(θ, 1)
+    @inbounds for i in 1:n, d in 1:D
+        shift = 0.0
+        for b in 1:M
+            shift += loc[2D+1+b, i] * θ[b, d]
+        end
+        loc[d, i] = x[d, i] - shift
+    end
+    return
 end
 
 """
@@ -51,7 +89,7 @@ first: when localizations coincide (zero distance ties) another one can come fir
 `idx[1]` would keep the query itself and lose a real neighbor. If more than `k + 1` points
 coincide the query may be missing from `idx`; the first `k` others are kept either way.
 """
-@inline function _fill_others!(nbr::AbstractMatrix{Int}, col::Int, idx::AbstractVector{Int},
+@inline function _fill_others!(nbr::AbstractMatrix{<:Integer}, col::Int, idx::AbstractVector{Int},
                                self::Int, k::Int)
     j = 0
     @inbounds for c in idx
@@ -64,88 +102,223 @@ coincide the query may be missing from `idx`; the first `k` others are kept eith
 end
 
 """
-    build_neighbors!(state, x, y)
+    find_neighbors!(q, θ)
 
-Build neighbor indices from 2D coordinates using KDTree.
+Find each localization's nearest others, in the sum `q`, at the positions corrected by `θ`.
 """
-function build_neighbors!(state::NeighborState{T}, x::Vector{T}, y::Vector{T}) where {T<:Real}
-    N = length(x)
-    k = min(state.k, N - 1)
-    if k < 1
-        return
+function find_neighbors!(q::NeighborSum, θ::AbstractMatrix{Float64})
+    θ == q.found_at && return
+    _move!(q, θ)
+    (D, n), k = size(q.x), size(q.neighbors, 1)
+    points = q.loc[1:D, :]
+    idxs, _ = knn(KDTree(points; leafsize = 10), points[:, 1:n], k + 1)  # k + 1: the query is among them
+    for i in 1:n
+        _fill_others!(q.neighbors, i, idxs[i], i, k)
     end
+    q.found_at = Matrix(θ)
+    return
+end
 
-    data = Matrix{T}(undef, 2, N)
-    @inbounds for i in 1:N
-        data[1, i] = x[i]
-        data[2, i] = y[i]
-    end
+"Largest distance (μm) between the drifts `a` and `b` at the frames of `q.Φ_test`."
+moved(q::NeighborSum, a, b) = maximum(norm, eachcol((a .- b)' * q.Φ_test))
 
-    kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, k + 1, true)  # k + 1: the query is among them
-
-    @inbounds for i in 1:N
-        _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
-    end
-
-    state.rebuild_count += 1
+"""
+exp(x) for x ≤ 0 in a form the compiler turns into vector instructions. Relative error below 1e-15 down
+to x = -700; below that it stays at exp(-700), about 1e-304.
+"""
+@inline function _exp_neg(x::Float64)
+    x = ifelse(x > -700.0, x, -700.0)
+    z = muladd(x, 1.4426950408889634, 6.755399441055744e15)  # x / log(2), rounded, in the low bits
+    n = z - 6.755399441055744e15
+    r = muladd(n, -1.9082149292705877e-10, muladd(n, -0.6931471803691238, x))
+    p = evalpoly(r, (1.0, 1.0, 1 / 2, 1 / 6, 1 / 24, 1 / 120, 1 / 720, 1 / 5040, 1 / 40320,
+                     1 / 362880, 1 / 3628800, 1 / 39916800, 1 / 479001600))
+    return reinterpret(Float64, reinterpret(Int64, p) + (reinterpret(Int64, z) << 52))
 end
 
 """
-    build_neighbors!(state, x, y, z)
-
-Build neighbor indices from 3D coordinates using KDTree.
+Log of localization `i`'s neighbor sum, Σ_j exp(-KL(i ‖ j)), plus 1 with `q.own`. Leaves each
+neighbor's share of the sum in `q.term` and (x_i - x_j)/σ_j² of each axis in `q.slope`.
 """
-function build_neighbors!(state::NeighborState{T}, x::Vector{T}, y::Vector{T}, z::Vector{T}) where {T<:Real}
-    N = length(x)
-    k = min(state.k, N - 1)
-    if k < 1
-        return
-    end
-
-    data = Matrix{T}(undef, 3, N)
-    @inbounds for i in 1:N
-        data[1, i] = x[i]
-        data[2, i] = y[i]
-        data[3, i] = z[i]
-    end
-
-    kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, k + 1, true)
-
-    @inbounds for i in 1:N
-        _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
-    end
-
-    state.rebuild_count += 1
-end
-
-"""
-    max_drift_magnitude(intra, nframes)
-
-Compute maximum drift magnitude across test frames for current polynomial.
-Kept for callers outside the cost-function hot path (e.g. findintra! outer
-loop convergence checks) — rebuild gating itself uses vector deltas now.
-"""
-function max_drift_magnitude(intra::AbstractIntraDrift, nframes::Int)
-    max_drift = 0.0
-    for frame in (1, max(1, nframes ÷ 2), max(1, nframes))
-        drift_sq = 0.0
-        for dim in 1:intra.ndims
-            d = evaluate_at_frame(intra.dm[dim], frame)
-            drift_sq += d * d
+@inline function _neighbor_terms!(q::NeighborSum, i::Int)
+    (; loc, neighbors, term, slope) = q
+    D, k = size(slope, 2), size(neighbors, 1)
+    @inbounds begin
+        # -KL(i ‖ j) = D/2 + Σ_d log(σ_i/σ_j) - Σ_d (σ_i² + (x_i - x_j)²) / (2σ_j²)
+        c = D / 2 - loc[2D+1, i]
+        @simd ivdep for j in 1:k
+            term[j] = c + loc[2D+1, neighbors[j, i]]
         end
-        max_drift = max(max_drift, sqrt(drift_sq))
+        for d in 1:D
+            xi, vi = loc[d, i], 1 / loc[D+d, i]
+            @simd ivdep for j in 1:k
+                p = neighbors[j, i]
+                w, δ = loc[D+d, p], xi - loc[d, p]
+                term[j] -= w * (δ * δ + vi) / 2
+                slope[j, d] = w * δ
+            end
+        end
+        # Without the own term the largest exponent is taken out: far neighbors must keep their pull.
+        top = q.own ? 0.0 : -Inf
+        if !q.own
+            @simd for j in 1:k
+                top = ifelse(term[j] > top, term[j], top)
+            end
+        end
+        s = 0.0
+        @simd ivdep for j in 1:k
+            e = _exp_neg(term[j] - top)
+            term[j] = e
+            s += e
+        end
+        r = 1 / (s + q.own)
+        @simd ivdep for j in 1:k
+            term[j] *= r
+        end
     end
-    return max_drift
+    return q.own ? log1p(s) : top + log(s)
+end
+
+"""
+    neighbor_cost!(G, q, θ) -> cost
+
+Mean over the dataset's localizations of -log(neighbor sum / number of terms) at the drift `θ`, for
+the neighbors last found. The entropies of the localizations' own Gaussians, which no drift changes,
+are left out; `_shift_cost` adds a constant for them where the overlap arbiter compares costs. `G`, when not `nothing`, receives the derivative with respect to `θ`.
+"""
+function neighbor_cost!(G::Union{Nothing,AbstractMatrix{Float64}}, q::NeighborSum, θ::AbstractMatrix{Float64})
+    _move!(q, θ)
+    (; loc, neighbors, term, part, slope) = q
+    (M, D), (k, n) = size(θ), size(neighbors)
+    G === nothing || fill!(G, 0.0)
+    total = 0.0
+    @inbounds for i in 1:n
+        total += _neighbor_terms!(q, i)
+        G === nothing && continue
+        for b in 1:M
+            row = 2D + 1 + b
+            φ = loc[row, i]
+            @simd ivdep for j in 1:k
+                part[j] = term[j] * (φ - loc[row, neighbors[j, i]])
+            end
+            for d in 1:D
+                g = 0.0
+                @simd for j in 1:k
+                    g += part[j] * slope[j, d]
+                end
+                G[b, d] -= g / n
+            end
+        end
+    end
+    return log(k + q.own) - total / n
+end
+
+"""
+    curvature(q, θ) -> H
+
+For each axis d the matrix H[:, :, d] of a parabola that touches the cost at `θ` and lies on or above
+it everywhere: the neighbors' shares of the sum are held at their values at `θ`. It sets the length of
+the first step a minimization tries: the lowest point of the parabola, or short of it, cannot raise the cost.
+"""
+function curvature(q::NeighborSum, θ::AbstractMatrix{Float64})
+    _move!(q, θ)
+    (; loc, neighbors, term) = q
+    (M, D), (k, n) = size(θ), size(neighbors)
+    H = zeros(M, M, D)
+    @inbounds for i in 1:n
+        _neighbor_terms!(q, i)
+        for d in 1:D, b in 1:M, a in 1:b
+            h = 0.0
+            @simd for j in 1:k
+                p = neighbors[j, i]
+                h += term[j] * loc[D+d, p] * (loc[2D+1+a, i] - loc[2D+1+a, p]) * (loc[2D+1+b, i] - loc[2D+1+b, p])
+            end
+            H[a, b, d] += h / n
+        end
+    end
+    for d in 1:D, b in 1:M, a in 1:b
+        H[b, a, d] = H[a, b, d]
+    end
+    return H
+end
+
+"""
+    Pull(weight, Φ, target)
+
+A penalty `weight * Σ_d (Σ_b Φ_b θ_bd - target_d)²` added to a fit's cost: it pulls the drift at one
+frame, whose Φ are given, toward `target`.
+"""
+struct Pull
+    weight::Float64
+    Φ::Vector{Float64}
+    target::Vector{Float64}
+end
+
+"""
+    minimize_cost(q, θ, pulls = Pull[]) -> θ
+
+Minimize the neighbor cost plus the penalties from `θ` with the neighbors last found (BFGS with exact
+derivatives, its first step scaled by `curvature`).
+"""
+function minimize_cost(q::NeighborSum, θ::Matrix{Float64}, pulls::Vector{Pull} = Pull[])
+    M, D = size(θ)
+    H = curvature(q, θ)
+    for p in pulls, d in 1:D
+        H[:, :, d] .+= 2 .* p.weight .* p.Φ .* p.Φ'
+    end
+    inverse = zeros(M * D, M * D)
+    for d in 1:D
+        h = H[:, :, d]
+        # The mean curvature is added in every direction. Along a direction that few neighbor pairs
+        # constrain, the bare parabola's first step went hundreds of nm on chunks of under 200
+        # localizations (degree 3), into minima far from the start.
+        floor = max(tr(h) / M, 1.0e-3)
+        r = (d-1)*M+1:d*M
+        inverse[r, r] = inv(Symmetric(h + floor * I))
+    end
+    function cost_and_gradient!(F, G, v)
+        t = reshape(v, M, D)
+        g = G === nothing ? nothing : reshape(G, M, D)
+        cost = neighbor_cost!(g, q, t)
+        for p in pulls, d in 1:D
+            gap = dot(p.Φ, view(t, :, d)) - p.target[d]
+            cost += p.weight * gap^2
+            g === nothing || (g[:, d] .+= 2 * p.weight * gap .* p.Φ)
+        end
+        return cost
+    end
+    result = optimize(Optim.only_fg!(cost_and_gradient!), vec(θ), BFGS(; initial_invH = _ -> inverse),
+                      Optim.Options(; x_abstol = _FIT_STEP_TOL))
+    return Matrix(reshape(Optim.minimizer(result), M, D))
+end
+
+"""
+    fit_drift(q, θ, pulls = Pull[]) -> θ
+
+Minimize from `θ`, finding the neighbors there and again, at most twice, after a minimization that
+moved the drift by `_REBUILD_THRESHOLD` or more since they were found.
+"""
+function fit_drift(q::NeighborSum, θ::Matrix{Float64}, pulls::Vector{Pull} = Pull[])
+    for _ in 1:3
+        find_neighbors!(q, θ)
+        θ = minimize_cost(q, θ, pulls)
+        moved(q, θ, q.found_at) < _REBUILD_THRESHOLD && break
+    end
+    return θ
+end
+
+"The neighbor cost at `θ` with the neighbors found there."
+function fresh_cost(q::NeighborSum, θ::Matrix{Float64})
+    find_neighbors!(q, θ)
+    return neighbor_cost!(nothing, q, θ)
 end
 
 """
     drift_vecs!(buf, intra, nframes)
 
-Fill `buf` (ndims × _DRIFT_TEST_FRAMES_N) with drift vectors at test frames
-[1, ⌊nframes/2⌋, nframes]. Using vectors (not just magnitudes) means a
-direction/sign change at the same magnitude is still picked up as a change.
+Fill `buf` (ndims × 3) with the drift vectors at frames [1, ⌊nframes/2⌋, nframes], from which
+the `:iterative` mode measures how far a pass moved the drift (`max_drift_vec_delta`). Vectors, not
+magnitudes, so a change of direction at the same magnitude counts.
 """
 @inline function drift_vecs!(buf::AbstractMatrix, intra::AbstractIntraDrift, nframes::Int)
     f1 = 1
@@ -162,10 +335,7 @@ end
 """
     max_drift_vec_delta(current, last)
 
-Max Euclidean norm of column-wise differences between two ndims × n_test_frames
-drift-vector matrices. Triggers a rebuild if this exceeds rebuild_threshold
-even when the scalar magnitude max_drift_magnitude is unchanged (e.g. rotation
-of the drift vector at the midpoint frame).
+Largest distance between the drift vectors of two such matrices, over their columns.
 """
 @inline function max_drift_vec_delta(current::AbstractMatrix{T}, last::AbstractMatrix{T}) where {T<:Real}
     max_delta = zero(T)
@@ -180,602 +350,4 @@ of the drift vector at the midpoint frame).
         max_delta = s > max_delta ? s : max_delta
     end
     return max_delta
-end
-
-"""
-    maybe_rebuild_neighbors!(state, x_work, y_work, intra, nframes)
-
-Check if neighbors need rebuilding based on drift-vector change. Uses the
-ndims × n_test_frames vector representation so direction changes at the same
-magnitude still trigger a rebuild.
-"""
-function maybe_rebuild_neighbors!(state::NeighborState{T},
-                                   x_work::Vector{T}, y_work::Vector{T},
-                                   intra::AbstractIntraDrift, nframes::Int) where {T<:Real}
-    state.allow_rebuild || return
-    drift_vecs!(state.current_drift_vecs, intra, nframes)
-
-    if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) > state.rebuild_threshold
-        build_neighbors!(state, x_work, y_work)
-        state.last_drift_vecs .= state.current_drift_vecs
-    end
-end
-
-"""
-    maybe_rebuild_neighbors!(state, x_work, y_work, z_work, intra, nframes)
-
-3D version of maybe_rebuild_neighbors!
-"""
-function maybe_rebuild_neighbors!(state::NeighborState{T},
-                                   x_work::Vector{T}, y_work::Vector{T}, z_work::Vector{T},
-                                   intra::AbstractIntraDrift, nframes::Int) where {T<:Real}
-    state.allow_rebuild || return
-    drift_vecs!(state.current_drift_vecs, intra, nframes)
-
-    if max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) > state.rebuild_threshold
-        build_neighbors!(state, x_work, y_work, z_work)
-        state.last_drift_vecs .= state.current_drift_vecs
-    end
-end
-
-# ============================================================================
-# Adaptive Entropy cost functions (neighbor indices exclude self; the intra sums add the
-# localization's own term through _logsumexp_self)
-# ============================================================================
-
-"""
-    entropy1_2D_adaptive(neighbor_indices, k, x, y, σ_x, σ_y, kldiv)
-
-Compute entropy using pre-computed neighbor indices (self excluded from the indices; its
-term, exp(0) = 1, is added by `_logsumexp_self`).
-Uses matrix-stored neighbor indices (k × N) and pre-allocated kldiv buffer.
-"""
-function entropy1_2D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
-                               x::Vector{T}, y::Vector{T},
-                               σ_x::Vector{T}, σ_y::Vector{T},
-                               kldiv::Vector{T}) where {T<:Real}
-    N = length(x)
-
-    if k < 1
-        return entropy_HD(σ_x, σ_y)
-    end
-
-    log_k = log(T(k + 1))  # k neighbors and the localization itself
-    out = T(0)
-
-    @inbounds for i in 1:N
-        xi, yi = x[i], y[i]
-        sxi, syi = σ_x[i], σ_y[i]
-
-        for j in 1:k
-            jj = neighbor_indices[j, i]
-            kldiv[j] = -divKL_2D(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
-        end
-
-        out += _logsumexp_self(kldiv, k) - log_k
-    end
-
-    return entropy_HD(σ_x, σ_y) - out / N
-end
-
-"""
-    entropy1_3D_adaptive(neighbor_indices, k, x, y, z, σ_x, σ_y, σ_z, kldiv)
-
-3D version of entropy1_2D_adaptive.
-"""
-function entropy1_3D_adaptive(neighbor_indices::Matrix{Int}, k::Int,
-                               x::Vector{T}, y::Vector{T}, z::Vector{T},
-                               σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T},
-                               kldiv::Vector{T}) where {T<:Real}
-    N = length(x)
-
-    if k < 1
-        return entropy_HD(σ_x, σ_y, σ_z)
-    end
-
-    log_k = log(T(k + 1))  # k neighbors and the localization itself
-    out = T(0)
-
-    @inbounds for i in 1:N
-        xi, yi, zi = x[i], y[i], z[i]
-        sxi, syi, szi = σ_x[i], σ_y[i], σ_z[i]
-
-        for j in 1:k
-            jj = neighbor_indices[j, i]
-            kldiv[j] = -divKL_3D(xi, yi, zi, sxi, syi, szi,
-                               x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
-        end
-
-        out += _logsumexp_self(kldiv, k) - log_k
-    end
-
-    return entropy_HD(σ_x, σ_y, σ_z) - out / N
-end
-
-"""
-INTRA-ENTROPY with adaptive neighbor rebuilding (2D)
-"""
-function costfun_entropy_intra_2D_adaptive(θ, x::Vector{T}, y::Vector{T},
-                                            σ_x::Vector{T}, σ_y::Vector{T},
-                                            framenum::Vector{Int}, maxn::Int,
-                                            intra::AbstractIntraDrift,
-                                            state::NeighborState{T}, nframes::Int;
-                                            x_work::Vector{T}=similar(x),
-                                            y_work::Vector{T}=similar(y)) where {T<:Real}
-    theta2intra!(intra, θ)
-    N = length(x)
-
-    @inbounds for i in 1:N
-        x_work[i] = correctdrift(x[i], framenum[i], intra.dm[1])
-        y_work[i] = correctdrift(y[i], framenum[i], intra.dm[2])
-    end
-
-    maybe_rebuild_neighbors!(state, x_work, y_work, intra, nframes)
-
-    return entropy1_2D_adaptive(state.neighbor_indices, state.k,
-                                 x_work, y_work, σ_x, σ_y, state.kldiv)
-end
-
-"""
-INTRA-ENTROPY with adaptive neighbor rebuilding (3D)
-"""
-function costfun_entropy_intra_3D_adaptive(θ, x::Vector{T}, y::Vector{T}, z::Vector{T},
-                                            σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T},
-                                            framenum::Vector{Int}, maxn::Int,
-                                            intra::AbstractIntraDrift,
-                                            state::NeighborState{T}, nframes::Int;
-                                            x_work::Vector{T}=similar(x),
-                                            y_work::Vector{T}=similar(y),
-                                            z_work::Vector{T}=similar(z)) where {T<:Real}
-    theta2intra!(intra, θ)
-    N = length(x)
-
-    @inbounds for i in 1:N
-        x_work[i] = correctdrift(x[i], framenum[i], intra.dm[1])
-        y_work[i] = correctdrift(y[i], framenum[i], intra.dm[2])
-        z_work[i] = correctdrift(z[i], framenum[i], intra.dm[3])
-    end
-
-    maybe_rebuild_neighbors!(state, x_work, y_work, z_work, intra, nframes)
-
-    return entropy1_3D_adaptive(state.neighbor_indices, state.k,
-                                 x_work, y_work, z_work,
-                                 σ_x, σ_y, σ_z, state.kldiv)
-end
-
-# ============================================================================
-# Intra-dataset entropy cost — merged-cloud variant for iteration 2+
-# ============================================================================
-# Probe: dataset_n points corrected by the intra polynomial under optimization.
-# Reference: all other datasets, already fully drift-corrected (inter + intra
-#            applied before findintra! is called, so they're a fixed scaffold
-#            in the common frame).
-# This mirrors costfun_entropy_inter_2D_merged — the KDTree is built over the
-# combined (probe ∪ reference) cloud and the probe's nearest neighbors can be
-# either other probe points (coords vary with θ) or reference points (fixed).
-# Using the merged cloud stops intra ↔ inter from chasing each other in a
-# limit cycle: intra now sees the same structural scaffold that findinter! sees.
-#
-# Rebuild is gated on state.allow_rebuild — findintra! freezes the state
-# during each optimize() call and drives rebuilds from an outer loop.
-# Caller must set state.last_rebuild_drift = Inf before the first call so
-# the initial build fires.
-
-"""
-INTRA-ENTROPY merged-cloud (2D) — iteration 2+ intra fit against all datasets.
-
-Ref points are **fixed** during optimize() (they're the other datasets' already
-fully-corrected coords). The caller (findintra!) fills `data_combined[:, N_n+1:end]`
-ONCE before the optimize loop; this function only rewrites the probe columns
-(1:N_n) each evaluation. σ_x_ref / σ_y_ref must align with the ref slots of
-data_combined.
-"""
-function costfun_entropy_intra_2D_merged(θ,
-    x_n::Vector{T}, y_n::Vector{T}, σ_x_n::Vector{T}, σ_y_n::Vector{T},
-    framenum_n::Vector{Int},
-    σ_x_ref::Vector{T}, σ_y_ref::Vector{T},
-    maxn::Int, intra::AbstractIntraDrift, nframes::Int,
-    data_combined::Matrix{T},
-    state::NeighborState{T};
-    x_work::Vector{T} = similar(x_n),
-    y_work::Vector{T} = similar(y_n)) where {T<:Real}
-
-    theta2intra!(intra, θ)
-    N_n = length(x_n)
-    N_ref = length(σ_x_ref)
-    N_combined = N_n + N_ref
-
-    @inbounds for i in 1:N_n
-        x_work[i] = correctdrift(x_n[i], framenum_n[i], intra.dm[1])
-        y_work[i] = correctdrift(y_n[i], framenum_n[i], intra.dm[2])
-        data_combined[1, i] = x_work[i]
-        data_combined[2, i] = y_work[i]
-        # ref columns (N_n+1 : end) were filled once by the caller and stay put
-    end
-
-    k = min(maxn, N_combined - 1)
-
-    # Rebuild gating: vector delta of drift at [1, mid, end] frames. Catches
-    # same-magnitude direction/sign changes that the scalar max_drift_magnitude
-    # comparison would miss.
-    need_rebuild = false
-    if state.allow_rebuild
-        drift_vecs!(state.current_drift_vecs, intra, nframes)
-        need_rebuild = max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) > state.rebuild_threshold
-    end
-
-    if need_rebuild
-        kdtree = KDTree(data_combined; leafsize = 10)
-        query_points = view(data_combined, :, 1:N_n)
-        idxs, _ = knn(kdtree, query_points, k + 1, true)
-        @inbounds for i in 1:N_n
-            _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
-        end
-        state.last_drift_vecs .= state.current_drift_vecs
-        state.rebuild_count += 1
-    end
-
-    log_k = log(T(k + 1))  # k neighbors and the localization itself
-    out = T(0)
-
-    @inbounds for i in 1:N_n
-        xi, yi = x_work[i], y_work[i]
-        sxi, syi = σ_x_n[i], σ_y_n[i]
-
-        for j in 1:k
-            jj = state.neighbor_indices[j, i]
-            if jj <= N_n
-                xj, yj = x_work[jj], y_work[jj]
-                sxj, syj = σ_x_n[jj], σ_y_n[jj]
-            else
-                ref_idx = jj - N_n
-                xj = data_combined[1, jj]
-                yj = data_combined[2, jj]
-                sxj, syj = σ_x_ref[ref_idx], σ_y_ref[ref_idx]
-            end
-            state.kldiv[j] = -divKL_2D(xi, yi, sxi, syi, xj, yj, sxj, syj)
-        end
-
-        out += _logsumexp_self(state.kldiv, k) - log_k
-    end
-
-    return entropy_HD(σ_x_n, σ_y_n) - out / N_n
-end
-
-"""
-INTRA-ENTROPY merged-cloud (3D) — iteration 2+ intra fit against all datasets.
-
-Ref columns of `data_combined` filled once by caller (see 2D variant's docstring).
-"""
-function costfun_entropy_intra_3D_merged(θ,
-    x_n::Vector{T}, y_n::Vector{T}, z_n::Vector{T},
-    σ_x_n::Vector{T}, σ_y_n::Vector{T}, σ_z_n::Vector{T},
-    framenum_n::Vector{Int},
-    σ_x_ref::Vector{T}, σ_y_ref::Vector{T}, σ_z_ref::Vector{T},
-    maxn::Int, intra::AbstractIntraDrift, nframes::Int,
-    data_combined::Matrix{T},
-    state::NeighborState{T};
-    x_work::Vector{T} = similar(x_n),
-    y_work::Vector{T} = similar(y_n),
-    z_work::Vector{T} = similar(z_n)) where {T<:Real}
-
-    theta2intra!(intra, θ)
-    N_n = length(x_n)
-    N_ref = length(σ_x_ref)
-    N_combined = N_n + N_ref
-
-    @inbounds for i in 1:N_n
-        x_work[i] = correctdrift(x_n[i], framenum_n[i], intra.dm[1])
-        y_work[i] = correctdrift(y_n[i], framenum_n[i], intra.dm[2])
-        z_work[i] = correctdrift(z_n[i], framenum_n[i], intra.dm[3])
-        data_combined[1, i] = x_work[i]
-        data_combined[2, i] = y_work[i]
-        data_combined[3, i] = z_work[i]
-        # ref columns (N_n+1 : end) were filled once by caller
-    end
-
-    k = min(maxn, N_combined - 1)
-
-    need_rebuild = false
-    if state.allow_rebuild
-        drift_vecs!(state.current_drift_vecs, intra, nframes)
-        need_rebuild = max_drift_vec_delta(state.current_drift_vecs, state.last_drift_vecs) > state.rebuild_threshold
-    end
-
-    if need_rebuild
-        kdtree = KDTree(data_combined; leafsize = 10)
-        query_points = view(data_combined, :, 1:N_n)
-        idxs, _ = knn(kdtree, query_points, k + 1, true)
-        @inbounds for i in 1:N_n
-            _fill_others!(state.neighbor_indices, i, idxs[i], i, k)
-        end
-        state.last_drift_vecs .= state.current_drift_vecs
-        state.rebuild_count += 1
-    end
-
-    log_k = log(T(k + 1))  # k neighbors and the localization itself
-    out = T(0)
-
-    @inbounds for i in 1:N_n
-        xi, yi, zi = x_work[i], y_work[i], z_work[i]
-        sxi, syi, szi = σ_x_n[i], σ_y_n[i], σ_z_n[i]
-
-        for j in 1:k
-            jj = state.neighbor_indices[j, i]
-            if jj <= N_n
-                xj, yj, zj = x_work[jj], y_work[jj], z_work[jj]
-                sxj, syj, szj = σ_x_n[jj], σ_y_n[jj], σ_z_n[jj]
-            else
-                ref_idx = jj - N_n
-                xj = data_combined[1, jj]
-                yj = data_combined[2, jj]
-                zj = data_combined[3, jj]
-                sxj, syj, szj = σ_x_ref[ref_idx], σ_y_ref[ref_idx], σ_z_ref[ref_idx]
-            end
-            state.kldiv[j] = -divKL_3D(xi, yi, zi, sxi, syi, szi,
-                                       xj, yj, zj, sxj, syj, szj)
-        end
-
-        out += _logsumexp_self(state.kldiv, k) - log_k
-    end
-
-    return entropy_HD(σ_x_n, σ_y_n, σ_z_n) - out / N_n
-end
-
-# ============================================================================
-# Inter-dataset entropy cost functions (optimized merged cloud approach)
-# ============================================================================
-
-"""
-    InterNeighborState
-
-State for inter-dataset entropy optimization with adaptive neighbor rebuilding.
-Only rebuilds KDTree when shift magnitude changes significantly.
-"""
-mutable struct InterNeighborState{T<:Real}
-    neighbor_indices::Matrix{Int}           # k × N_n matrix of neighbor indices
-    last_shift::Vector{T}                   # shift at last rebuild
-    rebuild_threshold::T                    # shift change that triggers rebuild
-    rebuild_count::Int                      # for diagnostics
-    k::Int                                  # number of neighbors
-    kldiv::Vector{T}                        # pre-allocated divergence buffer
-    needs_initial_build::Bool               # true until first build
-    allow_rebuild::Bool                     # when false, cost fun sees a frozen objective
-end
-
-function InterNeighborState(N_n::Int, k::Int, rebuild_threshold::T) where {T<:Real}
-    neighbor_indices = Matrix{Int}(undef, k, N_n)
-    kldiv = Vector{T}(undef, k)
-    return InterNeighborState{T}(neighbor_indices, T[Inf, Inf], rebuild_threshold, 0, k, kldiv, true, true)
-end
-
-function InterNeighborState3D(N_n::Int, k::Int, rebuild_threshold::T) where {T<:Real}
-    neighbor_indices = Matrix{Int}(undef, k, N_n)
-    kldiv = Vector{T}(undef, k)
-    return InterNeighborState{T}(neighbor_indices, T[Inf, Inf, Inf], rebuild_threshold, 0, k, kldiv, true, true)
-end
-
-"""
-    costfun_entropy_inter_2D_merged(θ, x_n, y_n, σ_x_n, σ_y_n,
-                                     x_ref, y_ref, σ_x_ref, σ_y_ref,
-                                     maxn, inter; kwargs...)
-
-Inter-dataset entropy cost: compute entropy contribution from dataset_n points
-when merged with reference datasets.
-
-OPTIMIZATION: Uses adaptive neighbor rebuilding - only rebuilds KDTree when
-shift changes by more than the state's `rebuild_threshold` (0.1 μm in the package's callers). Since typical inter-dataset shifts are
-small, neighbors are stable across most optimizer iterations.
-
-When properly aligned, dataset_n points have lower entropy (neighbors are closer).
-
-# Arguments
-- `θ`: shift parameters [dx, dy]
-- `x_n, y_n`: coordinates of dataset to be shifted (uncorrected)
-- `σ_x_n, σ_y_n`: uncertainties of dataset to be shifted
-- `x_ref, y_ref`: coordinates of reference datasets (already corrected)
-- `σ_x_ref, σ_y_ref`: uncertainties of reference datasets
-- `maxn`: maximum neighbors for entropy calculation
-- `inter`: InterShift struct to update
-
-# Keyword Arguments
-- `divmethod`: divergence method ("KL")
-- `x_work, y_work`: pre-allocated work arrays for shifted coords
-- `data_combined`: pre-allocated 2×(N_n+N_ref) matrix for KDTree
-- `state`: InterNeighborState for adaptive rebuilding
-"""
-function costfun_entropy_inter_2D_merged(θ,
-    x_n::Vector{T}, y_n::Vector{T}, σ_x_n::Vector{T}, σ_y_n::Vector{T},
-    x_ref::Vector{T}, y_ref::Vector{T}, σ_x_ref::Vector{T}, σ_y_ref::Vector{T},
-    maxn::Int, inter::InterShift;
-    x_work::Vector{T}=similar(x_n),
-    y_work::Vector{T}=similar(y_n),
-    data_combined::Matrix{T}=Matrix{T}(undef, 2, length(x_n)+length(x_ref)),
-    state::Union{InterNeighborState{T}, Nothing}=nothing) where {T<:Real}
-
-    # Apply shift to dataset_n
-    theta2inter!(inter, θ)
-    N_n = length(x_n)
-    N_ref = length(x_ref)
-    N_combined = N_n + N_ref
-
-    @inbounds for i in 1:N_n
-        x_work[i] = correctdrift(x_n[i], inter, 1)
-        y_work[i] = correctdrift(y_n[i], inter, 2)
-    end
-
-    # Build combined coordinate matrix for KDTree
-    @inbounds for i in 1:N_n
-        data_combined[1, i] = x_work[i]
-        data_combined[2, i] = y_work[i]
-    end
-    @inbounds for i in 1:N_ref
-        data_combined[1, N_n + i] = x_ref[i]
-        data_combined[2, N_n + i] = y_ref[i]
-    end
-
-    k = min(maxn, N_combined - 1)
-
-    # Check if we need to rebuild neighbors.
-    # Initial build is always allowed; subsequent rebuilds only when state.allow_rebuild.
-    # findinter! freezes the state during optimize() and drives rebuilds from an outer loop
-    # to keep BFGS's view of the objective deterministic.
-    need_rebuild = state === nothing ||
-                   state.needs_initial_build ||
-                   (state.allow_rebuild &&
-                    sqrt((θ[1] - state.last_shift[1])^2 + (θ[2] - state.last_shift[2])^2) > state.rebuild_threshold)
-
-    local nb_local  # neighbor indices for the stateless fallback
-    if need_rebuild
-        kdtree = KDTree(data_combined; leafsize=10)
-        query_points = view(data_combined, :, 1:N_n)
-        idxs, _ = knn(kdtree, query_points, k + 1, true)
-
-        nbr = state !== nothing ? state.neighbor_indices : (nb_local = Matrix{Int}(undef, k, N_n))
-        @inbounds for i in 1:N_n
-            _fill_others!(nbr, i, idxs[i], i, k)
-        end
-        if state !== nothing
-            state.last_shift[1] = θ[1]
-            state.last_shift[2] = θ[2]
-            state.rebuild_count += 1
-            state.needs_initial_build = false
-        end
-    end
-
-    # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
-    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
-    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
-    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
-    log_k = log(T(k))
-    kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
-    out = T(0)
-
-    @inbounds for i in 1:N_n
-        xi, yi = x_work[i], y_work[i]
-        sxi, syi = σ_x_n[i], σ_y_n[i]
-
-        for j in 1:k
-            jj = state !== nothing ? state.neighbor_indices[j, i] : nb_local[j, i]
-            if jj <= N_n
-                xj, yj = x_work[jj], y_work[jj]
-                sxj, syj = σ_x_n[jj], σ_y_n[jj]
-            else
-                ref_idx = jj - N_n
-                xj, yj = x_ref[ref_idx], y_ref[ref_idx]
-                sxj, syj = σ_x_ref[ref_idx], σ_y_ref[ref_idx]
-            end
-            kldiv_buf[j] = -divKL_2D(xi, yi, sxi, syi, xj, yj, sxj, syj)
-        end
-
-        out += _logsumexp(kldiv_buf, k) - log_k
-    end
-
-    return entropy_HD(σ_x_n, σ_y_n) - out / N_n
-end
-
-"""
-    costfun_entropy_inter_3D_merged(θ, x_n, y_n, z_n, σ_x_n, σ_y_n, σ_z_n,
-                                     x_ref, y_ref, z_ref, σ_x_ref, σ_y_ref, σ_z_ref,
-                                     maxn, inter; kwargs...)
-
-3D version of `costfun_entropy_inter_2D_merged`. Same adaptive rebuilding optimization.
-"""
-function costfun_entropy_inter_3D_merged(θ,
-    x_n::Vector{T}, y_n::Vector{T}, z_n::Vector{T},
-    σ_x_n::Vector{T}, σ_y_n::Vector{T}, σ_z_n::Vector{T},
-    x_ref::Vector{T}, y_ref::Vector{T}, z_ref::Vector{T},
-    σ_x_ref::Vector{T}, σ_y_ref::Vector{T}, σ_z_ref::Vector{T},
-    maxn::Int, inter::InterShift;
-    x_work::Vector{T}=similar(x_n),
-    y_work::Vector{T}=similar(y_n),
-    z_work::Vector{T}=similar(z_n),
-    data_combined::Matrix{T}=Matrix{T}(undef, 3, length(x_n)+length(x_ref)),
-    state::Union{InterNeighborState{T}, Nothing}=nothing) where {T<:Real}
-
-    # Apply shift to dataset_n
-    theta2inter!(inter, θ)
-    N_n = length(x_n)
-    N_ref = length(x_ref)
-    N_combined = N_n + N_ref
-
-    @inbounds for i in 1:N_n
-        x_work[i] = correctdrift(x_n[i], inter, 1)
-        y_work[i] = correctdrift(y_n[i], inter, 2)
-        z_work[i] = correctdrift(z_n[i], inter, 3)
-    end
-
-    # Build combined coordinate matrix for KDTree
-    @inbounds for i in 1:N_n
-        data_combined[1, i] = x_work[i]
-        data_combined[2, i] = y_work[i]
-        data_combined[3, i] = z_work[i]
-    end
-    @inbounds for i in 1:N_ref
-        data_combined[1, N_n + i] = x_ref[i]
-        data_combined[2, N_n + i] = y_ref[i]
-        data_combined[3, N_n + i] = z_ref[i]
-    end
-
-    k = min(maxn, N_combined - 1)
-
-    # Check if we need to rebuild neighbors.
-    # Initial build is always allowed; subsequent rebuilds only when state.allow_rebuild.
-    # findinter! freezes the state during optimize() and drives rebuilds from an outer loop
-    # to keep BFGS's view of the objective deterministic.
-    need_rebuild = state === nothing ||
-                   state.needs_initial_build ||
-                   (state.allow_rebuild &&
-                    sqrt((θ[1] - state.last_shift[1])^2 + (θ[2] - state.last_shift[2])^2 + (θ[3] - state.last_shift[3])^2) > state.rebuild_threshold)
-
-    local nb_local  # neighbor indices for the stateless fallback
-    if need_rebuild
-        kdtree = KDTree(data_combined; leafsize=10)
-        query_points = view(data_combined, :, 1:N_n)
-        idxs, _ = knn(kdtree, query_points, k + 1, true)
-
-        nbr = state !== nothing ? state.neighbor_indices : (nb_local = Matrix{Int}(undef, k, N_n))
-        @inbounds for i in 1:N_n
-            _fill_others!(nbr, i, idxs[i], i, k)
-        end
-        if state !== nothing
-            state.last_shift[1] = θ[1]
-            state.last_shift[2] = θ[2]
-            state.last_shift[3] = θ[3]
-            state.rebuild_count += 1
-            state.needs_initial_build = false
-        end
-    end
-
-    # Compute entropy contribution from dataset_n points only
-    # The inter refine keeps the neighbor sum without the own term. Its unbounded pull reaches a
-    # partner across the cross-correlation seed's bin, which the bounded term does not on precise
-    # data (a 20 nm shift at 2 nm precision was lost); the CC seed, the overlap arbiter and, in
-    # continuous mode, the penalty toward the measured shift guard it (CLAUDE.md, "Entropy self term").
-    log_k = log(T(k))
-    kldiv_buf = state !== nothing ? state.kldiv : Vector{T}(undef, k)
-    out = T(0)
-
-    @inbounds for i in 1:N_n
-        xi, yi, zi = x_work[i], y_work[i], z_work[i]
-        sxi, syi, szi = σ_x_n[i], σ_y_n[i], σ_z_n[i]
-
-        for j in 1:k
-            jj = state !== nothing ? state.neighbor_indices[j, i] : nb_local[j, i]
-            if jj <= N_n
-                xj, yj, zj = x_work[jj], y_work[jj], z_work[jj]
-                sxj, syj, szj = σ_x_n[jj], σ_y_n[jj], σ_z_n[jj]
-            else
-                ref_idx = jj - N_n
-                xj, yj, zj = x_ref[ref_idx], y_ref[ref_idx], z_ref[ref_idx]
-                sxj, syj, szj = σ_x_ref[ref_idx], σ_y_ref[ref_idx], σ_z_ref[ref_idx]
-            end
-            kldiv_buf[j] = -divKL_3D(xi, yi, zi, sxi, syi, szi, xj, yj, zj, sxj, syj, szj)
-        end
-
-        out += _logsumexp(kldiv_buf, k) - log_k
-    end
-
-    return entropy_HD(σ_x_n, σ_y_n, σ_z_n) - out / N_n
 end

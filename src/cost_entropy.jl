@@ -8,21 +8,6 @@ https://doi.org/10.1364/OE.426620
 Optimized for minimal allocations - uses scalar operations in inner loops.
 """
 
-# Zero-allocation logsumexp for pre-allocated buffers: log of the neighbor sum without the own
-# term, as the inter refine uses it (see costfun_entropy_inter_2D_merged)
-@inline function _logsumexp(x::AbstractVector{T}, n::Int) where T
-    m = x[1]
-    @inbounds for i in 2:n
-        xi = x[i]
-        m = ifelse(xi > m, xi, m)
-    end
-    s = zero(T)
-    @inbounds for i in 1:n
-        s += exp(x[i] - m)
-    end
-    return m + log(s)
-end
-
 """
     _logsumexp_self(x, n) -> log(1 + Σ_{j ≤ n} exp(x[j]))
 
@@ -54,13 +39,11 @@ end
 # ============================================================================
 
 """
-The drift-independent constant the fit costs carry: a sum over the localizations of
+A drift-independent constant: the sum over the localizations of
 `0.5 log(2πe) + 0.5 log(σ_x σ_y)` (3D: `σ_x σ_y σ_z`). It is not the entropy of the mixture's
 components (a K-dimensional Gaussian's is `(K/2) log(2πe) + Σ_k log σ_k`, see
-`_component_entropy_mean`), and the costs add it to a per-localization mean, so it
-dominates their value as N grows. It only offsets them: the fits' minima and the comparisons
-between candidates do not depend on it. The overlap arbiter's tie tolerance (`_COST_RTOL`)
-is relative to the cost and so scales with it.
+`_component_entropy_mean`). The fits minimize a cost without it (`neighbor_cost!`). `_shift_cost`
+adds it for the overlap arbiter, whose tie tolerance (`_COST_RTOL`) is relative to the cost.
 """
 function entropy_HD(σ_x::Vector{T}, σ_y::Vector{T}) where {T<:Real}
     c = T(0.5) * log(T(2) * T(π) * T(ℯ))

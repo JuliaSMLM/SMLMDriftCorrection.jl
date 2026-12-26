@@ -60,7 +60,7 @@ config = DriftConfig(quality=:iterative, degree=3, verbose=1)
 (smld_corrected, info) = driftcorrect(smld; quality=:iterative, degree=3, verbose=1)
 ```
 
-**Quality tier guidance:** `:singlepass` works well for most data. Use `:fft` for fast previews (~10x faster, less accurate). Use `:iterative` when maximum accuracy is needed (iterates intra↔inter until convergence).
+**Quality tier guidance:** `:singlepass` works well for most data. Use `:fft` for fast previews (about 2 to 4 times faster; it corrects shifts between datasets, not the drift within one). Use `:iterative` when maximum accuracy is needed (iterates intra↔inter until convergence).
 
 **Dataset mode guidance:** Use `:registered` (default) when datasets are independent acquisitions of the same FOV. Use `:continuous` when data is one long acquisition, in one file or split across files, with `chunk_frames` or `n_chunks` for a long one (at least about 500 localizations per chunk). The two modes run different inter-dataset algorithms; `quality=:fft` ignores `dataset_mode`.
 

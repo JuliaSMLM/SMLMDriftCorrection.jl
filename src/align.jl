@@ -447,92 +447,15 @@ function _align_entropy!(shifts, smlds, ndims_ref, config)
         end
 
         # The fit sees the sites that show the shift: among thousands of molecules that each SMLD has of its own,
-        # a few beads would not decide it
-        (; ref, tree, sd) = sites[seed.k]
-        ref_emitters = ref.emitters
-        x_ref = Float64[e.x for e in ref_emitters]
-        y_ref = Float64[e.y for e in ref_emitters]
-        σ_x_ref = Float64[e.σ_x for e in ref_emitters]
-        σ_y_ref = Float64[e.σ_y for e in ref_emitters]
-        if ndims_ref == 3
-            z_ref = Float64[e.z for e in ref_emitters]
-            σ_z_ref = Float64[e.σ_z for e in ref_emitters]
-        end
-        N_ref = length(ref_emitters)
-        emitters_i = sd.emitters
-        x_i = Float64[e.x for e in emitters_i]
-        y_i = Float64[e.y for e in emitters_i]
-        σ_x_i = Float64[e.σ_x for e in emitters_i]
-        σ_y_i = Float64[e.σ_y for e in emitters_i]
-        N_i = length(emitters_i)
-
-        if ndims_ref == 3
-            z_i = Float64[e.z for e in emitters_i]
-            σ_z_i = Float64[e.σ_z for e in emitters_i]
-        end
-
-        # Build entropy cost function (same pattern as findinter!)
-        inter = InterShift(ndims_ref)
-        x_work = similar(x_i)
-        y_work = similar(y_i)
-        k = min(config.maxn, N_i + N_ref - 1)
-        rebuild_threshold = 0.1  # 100nm
-
-        if ndims_ref == 2
-            data_combined = Matrix{Float64}(undef, 2, N_i + N_ref)
-            state = InterNeighborState(N_i, k, rebuild_threshold)
-            entropy_cost = θ -> costfun_entropy_inter_2D_merged(θ,
-                x_i, y_i, σ_x_i, σ_y_i,
-                x_ref, y_ref, σ_x_ref, σ_y_ref,
-                config.maxn, inter;
-                x_work=x_work, y_work=y_work,
-                data_combined=data_combined, state=state)
-        else  # 3D
-            z_work = similar(z_i)
-            data_combined = Matrix{Float64}(undef, 3, N_i + N_ref)
-            state = InterNeighborState3D(N_i, k, rebuild_threshold)
-            entropy_cost = θ -> costfun_entropy_inter_3D_merged(θ,
-                x_i, y_i, z_i, σ_x_i, σ_y_i, σ_z_i,
-                x_ref, y_ref, z_ref, σ_x_ref, σ_y_ref, σ_z_ref,
-                config.maxn, inter;
-                x_work=x_work, y_work=y_work, z_work=z_work,
-                data_combined=data_combined, state=state)
-        end
-
-        # Regularize toward CC result: cost = entropy + λ*||θ - θ_cc||²
+        # a few beads would not decide it.
         # Penalize departures from the CC seed; the overlap arbiter guards the basin.
         # Same pattern as findinter! regularization.
         # λ chosen so that a 0.5 μm deviation from CC adds ~0.25 to cost,
         # which is significant relative to typical entropy differences (~0.1-1.0).
-        λ = 1.0
-        myfun = θ -> entropy_cost(θ) + λ * sum((θ .- θ_cc).^2)
-
-        opt = Optim.Options(iterations=10000, g_abstol=1e-8, show_trace=false)
-        # Deterministic objective for BFGS: freeze state during optimize, drive
-        # KDTree rebuilds from an outer loop (mirrors findinter!).
-        state.allow_rebuild = true
-        entropy_cost(θ_cc)
-        state.allow_rebuild = false
-
-        θ0 = copy(θ_cc)
-        local res
-        for _ in 1:3
-            res = optimize(myfun, θ0, BFGS(), opt)
-            θ0 = Float64.(res.minimizer)
-            Δ2 = 0.0
-            for dim in 1:ndims_ref
-                Δ2 += (θ0[dim] - state.last_shift[dim])^2
-            end
-            sqrt(Δ2) < state.rebuild_threshold && break
-            state.allow_rebuild = true
-            entropy_cost(θ0)
-            state.allow_rebuild = false
-        end
-        cost = θ -> begin
-            state.needs_initial_build = true
-            entropy_cost(θ)
-        end
-        shifts[i] = _align_choose(sd, Float64.(res.minimizer), θ_cc, tree, ndims_ref, cost)
+        (; ref, tree, sd) = sites[seed.k]
+        q = _shift_sum(_coordinates(sd.emitters, ndims_ref)..., _coordinates(ref.emitters, ndims_ref)..., config.maxn)
+        refined = vec(fit_drift(q, Matrix(θ_cc'), [Pull(1.0, [1.0], θ_cc)]))
+        shifts[i] = _align_choose(sd, refined, θ_cc, tree, ndims_ref, θ -> _shift_cost(q, θ))
         _warn_kept(i, sites, seed, shifts[i])
     end
 end

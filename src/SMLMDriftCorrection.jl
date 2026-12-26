@@ -9,7 +9,7 @@ aligned to each other by cross-correlation refined with entropy. The main entry 
 module SMLMDriftCorrection
 
 using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d
-using LinearAlgebra: LinearAlgebra, norm
+using LinearAlgebra: LinearAlgebra, I, Symmetric, dot, norm, tr
 using NearestNeighbors: NearestNeighbors, KDTree, knn, nn
 using Optim: Optim, BFGS, optimize
 using SMLMData: SMLMData, AbstractSMLMConfig, AbstractSMLMInfo, BasicSMLD, Emitter2D,
