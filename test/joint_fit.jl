@@ -157,7 +157,7 @@ end
 @testset "A piece that drifts more than the others is linked too" begin
     # a stage that settles by 2 μm, 1.3 μm of them in the first of 5 pieces: smeared, that piece correlates with no other
     for seed in 1:2
-        (smld, truth) = drifting(seed; ndatasets = 1, nframes = 10_000, k_on = 0.04, shift = 0.0, travel = 0.0)
+        (smld, truth) = drifting(seed; ndatasets = 1, nframes = 10_000, density = 0.4, k_on = 0.04, shift = 0.0, travel = 0.0)
         settled(frame) = 2.0 * (1 - exp(-frame / 2000))
         foreach(e -> (e.x += 0.8 * settled(e.frame); e.y -= 0.6 * settled(e.frame)), smld.emitters)
         (corrected, _) = driftcorrect(smld; quality = :joint, dataset_mode = :continuous, n_chunks = 5)
@@ -165,6 +165,30 @@ end
         middle(piece, a) = median([o[a] for (e, o) in zip(smld.emitters, off) if (e.frame - 1) ÷ 2000 + 1 == piece])
         @test maximum(piece -> hypot(middle(piece, 1) - middle(5, 1), middle(piece, 2) - middle(5, 2)), 1:4) < 0.010
     end
+end
+
+@testset "A few localizations are not linked by chance" begin
+    # about 25 localizations in each of 40 pieces: a fit of such a piece by itself invents drift, with which chance can link it micrometers off
+    for seed in (1, 5, 9)
+        Random.seed!(seed)
+        (smld, _) = simulate(StaticSMLMConfig(; density = 0.1, σ_psf = 0.13, minphotons = 50, ndatasets = 1, nframes = 20_000, framerate = 50.0);
+            pattern = Nmer2D(n = 6, d = 0.2), molecule = GenericFluor(; photons = 5000.0, k_off = 50.0, k_on = 0.05), camera = IdealCamera(1:100, 1:100, 0.1))
+        truth = [[e.x, e.y] for e in smld.emitters]
+        foreach(e -> (u = e.frame / 20_000; e.x += 0.2 * sin(5u) + 0.05 * sin(16u); e.y += 0.15 * cos(7u)), smld.emitters)
+        (corrected, _) = driftcorrect(smld; quality = :joint, dataset_mode = :continuous, n_chunks = 40)
+        @test maximum(left(corrected, truth)) < 0.008
+    end
+end
+
+@testset "Datasets found where they are count as linked" begin
+    # else they are moved later on, onto beads that went dark early
+    (smld, _) = drifting(1)
+    (_, info) = driftcorrect(smld; quality = :joint)
+    b = DC._Blinks(smld, info.model)
+    θ = [k == 1 ? info.model.inter[d].dm[a] : info.model.intra[d].dm[a].coefficients[k-1] for k in 1:3, d in 1:5, a in 1:2]
+    (again, _, group) = DC._climb_again(b, θ, θ, collect(1:5), θ, collect(1:5), (0.003, 0.003))
+    @test length(unique(group)) == 1
+    @test maximum(abs, again .- θ) < 0.005         # with the least pull; the fit had widened it
 end
 
 @testset "Precise molecules among poor localizations are no beads" begin

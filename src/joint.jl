@@ -287,6 +287,46 @@ function _higher(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, 
     return θ
 end
 
+"The higher of the two climbs from `θ` moved by `shifts` (`_higher`), and the one without the pull at first."
+function _climb_from(b::_Blinks{D}, θ::Array{Float64,3}, shifts::Matrix{Float64}, pull::NTuple{D,Float64}) where {D}
+    θ = copy(θ)
+    θ[1, :, :] .+= shifts
+    held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
+    free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
+    return copy(_higher(b, held, free, pull)), free
+end
+
+"""
+    _climb_again(b, θ, free, group, start, datasets, pull) -> (θ, free, group)
+
+Links the datasets again from the coefficients `start` and climbs from there. The higher result is taken, and in it every one of `datasets` as
+the other has it where that is higher still: a few localizations can be linked by chance to a place micrometers off. A link of either
+result counts for the datasets that are in the end where it put them.
+"""
+function _climb_again(b::_Blinks{D}, θ::Array{Float64,3}, free::Array{Float64,3}, group::Vector{Int}, start::Array{Float64,3}, datasets::Vector{Int}, pull::NTuple{D,Float64}) where {D}
+    (shifts, new_group) = _link_datasets(_placed(b, start), b.dataset, length(group))
+    (new, new_free) = _climb_from(b, start, shifts, pull)
+    by = median(new[1, :, :] .- θ[1, :, :]; dims = 1)       # a common shift of all changes nothing
+    new[1, :, :] .-= by
+    new_free[1, :, :] .-= by
+    (old_height, new_height) = (_height(b, θ, pull), _height(b, new, pull))
+    (best, other, high) = new_height > old_height ? (new, θ, new_height) : (θ, new, old_height)
+    (best, best_free) = (copy(best), new_height > old_height ? new_free : free)
+    for d in datasets
+        maximum(abs, best[:, d, :] .- other[:, d, :]) > _PULL || continue
+        next = copy(best)
+        next[:, d, :] = other[:, d, :]
+        value = _height(b, next, pull)
+        value > high && ((best, best_free, high) = (next, next, value))
+    end
+    linked = collect(eachindex(group))
+    for (links, result) in ((group, θ), (new_group, new)), g in unique(links)
+        there = [d for d in eachindex(links) if links[d] == g && maximum(abs, best[1, d, :] .- result[1, d, :]) < _LINK_BIN]
+        isempty(there) || (linked[in(linked[there]).(linked)] .= minimum(linked[there]))
+    end
+    return best, best_free, linked
+end
+
 """
 The size of the pull along each axis that the coefficients `θ` ask for: half of them are smaller than the scale of a Cauchy distribution. Drift that
 most datasets have widens the pull; that of a few does not, nor does noise as long as the pull starts at its least size.
@@ -530,7 +570,8 @@ end
 
 Fits the polynomials of all datasets and the shifts between them together, and writes them into `model`: started from the shifts that link
 the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). A dataset that no link reaches can be smeared by its
-own drift, from about 1 μm on: it is fitted by itself and linked again, and all is linked and climbed once more if one is still without a link.
+own drift, from about 1 μm on: it is fitted by itself and linked again, and all is linked and climbed once more if one is still without a link
+(`_climb_again`).
 Datasets that share no molecules but a few beads are linked after that (`_link_on_beads`), with the drift within them taken off, and climbed
 again. In the end the partners are looked up again, the pull takes the size that the drift found asks for (`_pull`), and the climb is
 repeated until no coefficient moves by 0.03 nm.
@@ -549,29 +590,21 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
     here = sort!(unique(b.dataset))
     least = _PULL .* sqrt.(b.usual ./ minimum(b.usual))     # as many times larger as localizations are less precise along an axis, as in z
     pull = least
-    (held, free, group) = (θ, θ, Int[])
-    for pass in 1:2                                         # again where a dataset has no link
-        (shifts, group) = _link_datasets(_placed(b, θ), b.dataset, N)
-        alone = [d for d in here if count(==(group[d]), group) == 1]
-        if pass == 1 && !isempty(alone) && length(here) > 1 && size(θ, 1) > 1
-            # smeared by its own drift, perhaps: fitted by itself, which is kept where it gives a link
-            own = copy(θ)
-            _in_tasks(d -> findintra!(model.intra[d], smld, d, 100; skip_init = true), alone)
-            for d in alone, a in 1:D
-                own[2:end, d, a] = model.intra[d].dm[a].coefficients
-            end
-            (shifts_own, group_own) = _link_datasets(_placed(b, own), b.dataset, N)
-            linked = [d for d in alone if count(==(group_own[d]), group_own) > 1]
-            if !isempty(linked)
-                θ[2:end, linked, :] = own[2:end, linked, :]
-                (shifts, group) = (shifts_own, group_own)
-            end
+    unlinked(group) = length(here) > 1 ? [d for d in here if count(==(group[d]), group) == 1] : Int[]
+    (shifts, group) = _link_datasets(_placed(b, θ), b.dataset, N)
+    start = θ
+    (θ, free) = _climb_from(b, start, shifts, pull)
+    alone = unlinked(group)
+    if !isempty(alone) && size(θ, 1) > 1                    # smeared by their own drift, perhaps: each fitted by itself, and linked again
+        own = copy(start)
+        _in_tasks(d -> findintra!(model.intra[d], smld, d, 100; skip_init = true), alone)
+        for d in alone, a in 1:D
+            own[2:end, d, a] = model.intra[d].dm[a].coefficients
         end
-        θ[1, :, :] .+= shifts
-        held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
-        free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
-        θ = copy(_higher(b, held, free, pull))
-        length(unique(group[here])) == 1 && break
+        (θ, free, group) = _climb_again(b, θ, free, group, own, alone, pull)
+    end
+    if length(unique(group[here])) > 1                      # and once more without the drift that the climb has found
+        (θ, free, group) = _climb_again(b, θ, free, group, θ, here, pull)
     end
     (θ, pull) = _with_wide_pull(b, θ, free, pull, here)
     if length(unique(group[here])) > 1
