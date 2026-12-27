@@ -66,7 +66,7 @@ function corrected(smld; kw...)
     return worst, count(l -> occursin("of the other datasets than chance does", string(l.message)), logger.logs)
 end
 
-@testset "Datasets that share only joined beads, $quality" for quality in (:singlepass, :iterative, :fft)
+@testset "Datasets that share only joined beads, $quality" for quality in (:singlepass, :iterative, :fft, :joint)
     for (seed, beads) in ((1, 3), (2, 5), (3, 10))
         (worst, warnings) = corrected(datasets(seed; beads, own = 500); quality)
         @test worst < 0.010                  # hundreds of nm before, with a warning
@@ -91,7 +91,7 @@ end
 end
 
 @testset "Joined blinks: a warning where nothing is shared, none where molecules return" begin
-    for quality in (:singlepass, :fft)
+    for quality in (:singlepass, :fft, :joint)
         @test corrected(datasets(4; own = 300, spots = 5); quality)[2] == 1        # bright spots of each dataset's own are no evidence
         (worst, warnings) = corrected(datasets(5; shared = 300, own = 100, spots = 2); quality)
         @test worst < 0.030

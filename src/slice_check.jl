@@ -263,7 +263,7 @@ function _warn_slices(check, quality::Symbol)
     worst = argmax(s -> hypot(s.x, s.y), off)
     nm(v) = round(Int, 1000 * v)
     why = quality == :fft ?
-        "quality=:fft corrects no drift within a dataset; use :singlepass or :iterative for that" :
+        "quality=:fft corrects no drift within a dataset; use :singlepass, :iterative or :joint for that" :
         "The drift is not one the fitted polynomials follow, or the stage jumped. Fit one long movie in " *
         "chunks, or in shorter ones (dataset_mode=:continuous with chunk_frames or n_chunks); split the data at a jump. " *
         "In a sample of clusters whose molecules seldom return, a shift of this size can also be chance"

@@ -20,26 +20,31 @@ DriftConfig
 
 ### Quality Tiers
 
-The `quality` parameter selects the algorithm complexity:
+The `quality` parameter selects the algorithm:
 
 - **`:fft`** -- Fast cross-correlation of histogram images. No intra-dataset correction. Best for quick previews or very large datasets. It ignores `dataset_mode`.
 - **`:singlepass`** (default) -- One pass of entropy-based intra-dataset correction followed by cross-correlation-seeded, entropy-refined inter-dataset alignment. Good balance of speed and accuracy.
 - **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
+- **`:joint`** -- Fits the drift within all datasets and the shifts between them together, on the localizations of all datasets at once. The most accurate tier on sparse data, where a dataset by itself holds too few localizations to show its drift, and usually the fastest that corrects drift within datasets (not where few datasets can be linked to each other). Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)): every localization counts as one independent observation. Take out bright places that are fixed on the camera, such as hot pixels: in data with about as few true localizations the fit can follow them instead of the sample. `maxn`, `max_iterations` and `convergence_tol` do not apply to it.
 
 ### Dataset Modes
 
-The `dataset_mode` parameter selects the inter-dataset algorithm. In `:iterative`, continuous mode also adds boundary priors to the intra fit. `quality=:fft` ignores `dataset_mode` and uses the registered-style CC passes:
+The `dataset_mode` parameter selects the inter-dataset algorithm. In `:iterative`, continuous mode also adds boundary priors to the intra fit. In `:joint`, both modes are the same fit; continuous mode adds a pull between the end of the drift of one chunk and the start of the next. `quality=:fft` ignores `dataset_mode` and uses the registered-style CC passes:
 
 - **`:registered`** (default) -- Datasets are independent acquisitions of the same field of view (e.g., SeqSRM). With two datasets only the second is aligned, against the first. With three or more, every dataset including the reference is aligned against the others; moves within 30 nm of the current shift are damped by (N-1)/N (N = number of datasets) to remove the overcount from updating all datasets at once. Larger moves into another basin are applied in full. Datasets are counted only if they have localizations; an empty dataset is skipped.
 - **`:continuous`** -- One long acquisition split into multiple files or chunks. Each inter-chunk shift is measured by cross-correlating consecutive chunks (with endpoint-chaining kept only as a per-boundary fallback), then entropy-refined with continuity regularization.
 
-No tier, `:fft` included, applies a cross-correlation shift with a component over 5 μm. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](@ref "Theory and Workflow") for the alignment rules.
+No tier but `:joint` applies a cross-correlation shift with a component over 5 μm; `:joint` takes any that stands out clearly. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](@ref "Theory and Workflow") for the alignment rules.
 
 ### Chunking (Continuous Mode)
 
 A drift that a polynomial of the chosen `degree` cannot follow (for example a line plus one wave over the movie) is not fitted by the closest polynomial: the fit makes as many localizations compact as it can, so the result can be right for part of the movie and tens of nm off for the rest, and in such cases it can be worse than no correction. This concerns above all one long movie at the default settings, which do not chunk. A finished correction is checked for it, with a warning (see [Check of the Corrected Data](@ref)).
 
-For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning:
+For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning.
+
+With `quality=:joint` a chunk needs fewer, because every chunk is fitted to all others, and shorter chunks follow faster drift. A rule by the number of localizations per 1000 frames, after the blinks are joined: 1000 and more, chunks of 1000 frames; 250 to 1000, chunks of 2000 frames; fewer, no chunks and `degree=3`. Several datasets can be cut too: the tie between the end of one chunk and the start of the next gives way where the stage was moved between two datasets.
+
+For the default tier, for example:
 
 ```julia
 # Split into ~2500-frame chunks: round(n_frames / 2500) equal chunks, the last
@@ -129,6 +134,21 @@ traj = drift_trajectory(info.model)
 # Joins the datasets' polynomials end to end and leaves out the inter shifts (in continuous
 # mode, the shift at each chunk boundary); the default above is the fitted drift, inter + intra
 traj = drift_trajectory(info.model; cumulative=true)
+```
+
+### Apply the Drift to Other Localizations
+
+The fitted model corrects any localizations with the same dataset and frame numbers, for example those left out of the fit:
+
+```julia
+others_corrected = SMLMDriftCorrection.correctdrift(others, info.model)
+```
+
+After a run with chunks the model is numbered by chunks. Cut the other localizations the same way first, with the same setting; `others` needs the `n_frames` and `n_datasets` of the fitted data:
+
+```julia
+chunks = SMLMDriftCorrection.chunk_smld(others; chunk_frames = 2500).smld      # in the order of `others`, with dataset and frame numbers of the chunks
+others_corrected = SMLMDriftCorrection.correctdrift(chunks, info.model)
 ```
 
 ### Continuation

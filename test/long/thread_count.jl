@@ -13,7 +13,7 @@ function data(ndatasets, nframes, seed)
     return s
 end
 blocks, movie = data(4, 1000, 1), data(1, 4000, 2)
-for (s, kw) in ((blocks, (;)), (blocks, (; quality = :iterative)), (blocks, (; quality = :fft)),
+for (s, kw) in ((blocks, (;)), (blocks, (; quality = :iterative)), (blocks, (; quality = :fft)), (blocks, (; quality = :joint)),
                 (movie, (; dataset_mode = :continuous, chunk_frames = 1000)),
                 (movie, (; dataset_mode = :continuous, chunk_frames = 1000, quality = :iterative)))
     (out, info) = with_logger(() -> driftcorrect(s; kw...), NullLogger())
@@ -26,7 +26,7 @@ end
     answers = map((1, 2, 4)) do n
         cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$n --project=$(Base.active_project()) -e $FITS`
         lines = split.(filter(startswith("answer"), readlines(cmd)))
-        @test length(lines) == 5
+        @test length(lines) == 6
         @test all(l -> l[2] == string(n), lines)     # it ran with that number of threads
         last.(lines)
     end

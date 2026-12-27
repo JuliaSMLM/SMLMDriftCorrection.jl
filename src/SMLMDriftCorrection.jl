@@ -3,13 +3,13 @@
 
 Fiducial-free drift correction for single-molecule localization microscopy data, in 2D and 3D.
 Intra-dataset drift is fit with Legendre polynomials by entropy minimization; datasets are
-aligned to each other by cross-correlation refined with entropy. The main entry point is
+aligned to each other by cross-correlation refined with entropy; `quality = :joint` fits both together. The main entry point is
 [`driftcorrect`](@ref); [`align_smld`](@ref) aligns independent SMLDs.
 """
 module SMLMDriftCorrection
 
-using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d
-using LinearAlgebra: LinearAlgebra, I, Symmetric, dot, norm, tr
+using FourierTools: FourierTools, fft, fft2d, fftshift, fftshift2d, ifft2d, plan_irfft, rfft
+using LinearAlgebra: LinearAlgebra, Diagonal, I, Symmetric, cholesky!, dot, norm, tr
 using NearestNeighbors: NearestNeighbors, KDTree, inrange, knn, nn
 using Optim: Optim, BFGS, optimize
 using SMLMData: SMLMData, AbstractSMLMConfig, AbstractSMLMInfo, BasicSMLD, Emitter2D,
@@ -30,6 +30,7 @@ include("occupancy.jl")
 include("slice_check.jl")
 include("interface.jl")
 include("align.jl")
+include("joint.jl")
 include("diagnostics.jl")
 
 export driftcorrect
