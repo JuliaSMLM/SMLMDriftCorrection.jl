@@ -442,24 +442,27 @@ The last frame of each localization of `smld`: its own, but for one worth more t
 whose frames were joined are. A joined localization has the mean position of its frames and the number of the first; how long it lasted
 it does not say. It is taken to last until the next one at its place (150 nm) that is worth a quarter of it or more, or to the last
 frame recorded in its dataset, of which `n_frames` were taken: right for a bead that stays on, also where lost frames cut it in two.
-Its brightness would mislead: a bead can be as dim as a molecule or far brighter.
+Its brightness would mislead: a bead can be as dim as a molecule or far brighter. With `begun` below 1 only one that was on within that
+part of its dataset, or follows such a one at its place, is a bead: where most localizations are poor, good molecules are worth as much.
 """
-function _last_frames(smld::SMLD, worth::Vector{Float64}, n_frames::Vector{Int})
+function _last_frames(smld::SMLD, worth::Vector{Float64}, n_frames::Vector{Int}; begun::Float64 = 1.0)
     last_frames = Int[e.frame for e in smld.emitters]
     precise = findall(>(_SEEN_OVER[2]), worth)
     isempty(precise) && return last_frames
-    (seen, last_seen) = (zeros(Int, length(n_frames)), zeros(Int, length(n_frames)))
+    (seen, first_seen, last_seen) = (zeros(Int, length(n_frames)), copy(n_frames), zeros(Int, length(n_frames)))
     for e in smld.emitters
         seen[e.dataset] += 1
+        first_seen[e.dataset] = min(first_seen[e.dataset], e.frame)
         last_seen[e.dataset] = max(last_seen[e.dataset], e.frame)
     end
-    places = KDTree(reduce(hcat, [Float64(e.x), Float64(e.y)] for e in smld.emitters[precise]))
+    places = KDTree(reduce(hcat, [[Float64(e.x), Float64(e.y)] for e in smld.emitters[precise]]))
     for i in precise
         e = smld.emitters[i]
         ending = seen[e.dataset] > 100 ? last_seen[e.dataset] : n_frames[e.dataset]
         near = precise[inrange(places, [Float64(e.x), Float64(e.y)], 0.15)]
-        next = minimum((smld.emitters[j].frame for j in near if smld.emitters[j].dataset == e.dataset &&
-                        smld.emitters[j].frame > e.frame && worth[j] > worth[i] / 4); init = ending + 1)
+        frames = [smld.emitters[j].frame for j in near if smld.emitters[j].dataset == e.dataset && worth[j] > worth[i] / 4]
+        minimum(frames) - first_seen[e.dataset] <= begun * n_frames[e.dataset] || continue
+        next = minimum((frame for frame in frames if frame > e.frame); init = ending + 1)
         last_frames[i] = max(e.frame, next - 1)
     end
     return last_frames

@@ -25,7 +25,7 @@ The `quality` parameter selects the algorithm:
 - **`:fft`** -- Fast cross-correlation of histogram images. No intra-dataset correction. Best for quick previews or very large datasets. It ignores `dataset_mode`.
 - **`:singlepass`** (default) -- One pass of entropy-based intra-dataset correction followed by cross-correlation-seeded, entropy-refined inter-dataset alignment. Good balance of speed and accuracy.
 - **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
-- **`:joint`** -- Fits the drift within all datasets and the shifts between them together, on the localizations of all datasets at once. The most accurate tier on sparse data, where a dataset by itself holds too few localizations to show its drift, and the fastest that corrects drift within datasets. Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)): every localization counts as one independent observation. `maxn`, `max_iterations` and `convergence_tol` do not apply to it.
+- **`:joint`** -- Fits the drift within all datasets and the shifts between them together, on the localizations of all datasets at once. The most accurate tier on sparse data, where a dataset by itself holds too few localizations to show its drift, and usually the fastest that corrects drift within datasets (not where few datasets can be linked to each other). Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)): every localization counts as one independent observation. Take out bright places that are fixed on the camera, such as hot pixels: in data with about as few true localizations the fit can follow them instead of the sample. `maxn`, `max_iterations` and `convergence_tol` do not apply to it.
 
 ### Dataset Modes
 
@@ -130,6 +130,21 @@ traj = drift_trajectory(info.model)
 # Joins the datasets' polynomials end to end and leaves out the inter shifts (in continuous
 # mode, the shift at each chunk boundary); the default above is the fitted drift, inter + intra
 traj = drift_trajectory(info.model; cumulative=true)
+```
+
+### Apply the Drift to Other Localizations
+
+The fitted model corrects any localizations with the same dataset and frame numbers, for example those left out of the fit:
+
+```julia
+others_corrected = SMLMDriftCorrection.correctdrift(others, info.model)
+```
+
+After a run with chunks the model is numbered by chunks. Cut the other localizations the same way first, with the same setting; `others` needs the `n_frames` and `n_datasets` of the fitted data:
+
+```julia
+chunks = SMLMDriftCorrection.chunk_smld(others; chunk_frames = 2500).smld      # in the order of `others`, with dataset and frame numbers of the chunks
+others_corrected = SMLMDriftCorrection.correctdrift(chunks, info.model)
 ```
 
 ### Continuation

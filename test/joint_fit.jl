@@ -95,6 +95,9 @@ end
     (corrected, info) = driftcorrect(smld; quality = :joint, dataset_mode = :continuous, n_chunks = 4)
     @test maximum(left(corrected, truth)) < 0.003
     @test info.model.ndatasets == 4
+    # the model corrects other localizations cut in the same way
+    by_hand = DC.correctdrift(DC.chunk_smld(smld; n_chunks = 4).smld, info.model)
+    @test all(hypot(a.x - b.x, a.y - b.y) < 1e-9 for (a, b) in zip(by_hand.emitters, corrected.emitters))
 end
 
 @testset "Chunks of a sparse movie go on from each other" begin
@@ -149,6 +152,50 @@ end
     (_, info) = driftcorrect(BasicSMLD(emitters, IdealCamera(1:64, 1:64, 0.1), 1000, 3, Dict{String,Any}()); quality = :joint, degree = 1)
     @test all(d -> hypot((info.model.inter[d].dm .- offsets[d])...) < 0.004, 1:3)
     @test all(d -> isapprox(d.dm[1].coefficients[1], 0.05; atol = 0.006), info.model.intra)
+end
+
+@testset "A piece that drifts more than the others is linked too" begin
+    # a stage that settles by 2 μm, 1.3 μm of them in the first of 5 pieces: smeared, that piece correlates with no other
+    for seed in 1:2
+        (smld, truth) = drifting(seed; ndatasets = 1, nframes = 10_000, k_on = 0.04, shift = 0.0, travel = 0.0)
+        settled(frame) = 2.0 * (1 - exp(-frame / 2000))
+        foreach(e -> (e.x += 0.8 * settled(e.frame); e.y -= 0.6 * settled(e.frame)), smld.emitters)
+        (corrected, _) = driftcorrect(smld; quality = :joint, dataset_mode = :continuous, n_chunks = 5)
+        off = [(e.x - p[1], e.y - p[2]) for (e, p) in zip(corrected.emitters, truth)]
+        middle(piece, a) = median([o[a] for (e, o) in zip(smld.emitters, off) if (e.frame - 1) ÷ 2000 + 1 == piece])
+        @test maximum(piece -> hypot(middle(piece, 1) - middle(5, 1), middle(piece, 2) - middle(5, 2)), 1:4) < 0.010
+    end
+end
+
+@testset "Precise molecules among poor localizations are no beads" begin
+    # three poor localizations, anywhere, for every two of a molecule: the molecules are worth far more than the usual localization
+    localization(x, y, σ, frame) = Emitter2DFit{Float64}(x, y, 1000.0, 0.0, σ, σ, 1.0, 0.0; σ_xy = 0.0, frame, dataset = 1)
+    bead = [localization(2.0, 2.0, 0.001, 3), localization(2.001, 2.0, 0.001, 400)]                  # joined over frames, lost for one of them
+    molecules = [localization(4.0 + 0.2i, 3.0, 0.004, 100i) for i in 1:8]
+    poor = [localization(0.5i, 5.0, 0.016, 50i) for i in 1:20]
+    smld = BasicSMLD([bead; molecules; poor], IdealCamera(1:128, 1:64, 0.1), 1000, 1, Dict{String,Any}())
+    last_frames(; how...) = DC._last_frames(smld, DC._worth(smld), [1000]; how...)
+    @test last_frames(; begun = 0.05) == [399; 1000; [e.frame for e in [molecules; poor]]]
+    @test last_frames()[1:3] == [399, 1000, 1000]
+    # the fit, among localizations of 60 nm
+    for seed in (1, 4)
+        (smld, truth) = drifting(seed; ndatasets = 10, density = 3.0, k_on = 0.02, travel = 0.06)
+        poor = [localization(6.4 * rand(), 6.4 * rand(), 0.06, rand(1:1000)) for _ in 1:(3 * length(truth) ÷ 2)]
+        foreach(e -> e.dataset = rand(1:10), poor)
+        among = typeof(smld)([smld.emitters; poor], smld.camera, smld.n_frames, smld.n_datasets, smld.metadata)
+        (corrected, _) = driftcorrect(among; quality = :joint)
+        @test maximum(left(corrected, truth)) < 0.005         # of the molecules, which come first
+    end
+end
+
+@testset "Linking in depth takes memory in proportion to the localizations" begin
+    function memory(n)
+        side = sqrt(n / 50)                                   # as many localizations per area
+        at = [(side * rand(), side * rand(), rand()) for _ in 1:n]
+        return @allocated DC._link_depths!(zeros(4, 3), ones(Int, 4), at, rand(1:4, n))
+    end
+    memory(100)
+    @test memory(20_000) < 15 * memory(2_000)
 end
 
 @testset "Settings" begin

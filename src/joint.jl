@@ -57,7 +57,7 @@ function _Blinks(smld::SMLD, model::LegendrePolynomial, continuous::Bool = false
 end
 
 function _Blinks(at::Vector{NTuple{D,Float64}}, variance::Vector{NTuple{D,Float64}}, smld::SMLD, model::LegendrePolynomial, continuous::Bool) where {D}
-    last_frames = _last_frames(smld, _worth(smld), [_frame_count(intra) for intra in model.intra])
+    last_frames = _last_frames(smld, _worth(smld), [_frame_count(intra) for intra in model.intra]; begun = 0.05)
     variance = map(variance, smld.emitters, last_frames) do v, e, last_frame
         part = (last_frame - e.frame + 1) / _frame_count(model.intra[e.dataset])
         v .+ _BEST_KNOWN^2 .+ _MISFIT^2 * (1 - part) / (1 + 10 * part)
@@ -458,7 +458,7 @@ function _link_depths!(shifts, group, at::Vector{NTuple{3,Float64}}, dataset::Ve
         for n in 2:length(linked)
             others = reduce(vcat, members[linked[1:n-1]])
             (isempty(others) || isempty(members[linked[n]])) && continue
-            places = reduce(hcat, [at[i][1] - shifts[dataset[i], 1], at[i][2] - shifts[dataset[i], 2]] for i in others)
+            places = reduce(hcat, [[at[i][1] - shifts[dataset[i], 1], at[i][2] - shifts[dataset[i], 2]] for i in others])
             tree = KDTree(places)
             depths = [at[i][3] - shifts[dataset[i], 3] for i in others]
             (near, beside) = (zeros(2bins + 1), zeros(2bins + 1))
@@ -529,9 +529,11 @@ end
     _driftcorrect_joint!(model, smld, dataset_mode, verbose) -> (; iterations, converged, history)
 
 Fits the polynomials of all datasets and the shifts between them together, and writes them into `model`: started from the shifts that link
-the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). Datasets that share no molecules but a few
-beads are linked after that (`_link_on_beads`), with the drift within them taken off, and climbed again. In the end the partners are
-looked up again, the pull takes the size that the drift found asks for (`_pull`), and the climb is repeated until no coefficient moves by 0.03 nm.
+the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). A dataset that no link reaches can be smeared by its
+own drift, from about 1 μm on: it is fitted by itself and linked again, and all is linked and climbed once more if one is still without a link.
+Datasets that share no molecules but a few beads are linked after that (`_link_on_beads`), with the drift within them taken off, and climbed
+again. In the end the partners are looked up again, the pull takes the size that the drift found asks for (`_pull`), and the climb is
+repeated until no coefficient moves by 0.03 nm.
 """
 function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, dataset_mode::Symbol, verbose::Int)
     return _driftcorrect_joint!(model, smld, _Blinks(smld, model, dataset_mode == :continuous), verbose)
@@ -544,14 +546,33 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
         θ[1, d, a] = model.inter[d].dm[a]
         θ[2:end, d, a] = model.intra[d].dm[a].coefficients
     end
-    (shifts, group) = _link_datasets(_placed(b, θ), b.dataset, N)
-    θ[1, :, :] .+= shifts
     here = sort!(unique(b.dataset))
     least = _PULL .* sqrt.(b.usual ./ minimum(b.usual))     # as many times larger as localizations are less precise along an axis, as in z
     pull = least
-    held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
-    free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
-    θ = _higher(b, held, free, pull)
+    (held, free, group) = (θ, θ, Int[])
+    for pass in 1:2                                         # again where a dataset has no link
+        (shifts, group) = _link_datasets(_placed(b, θ), b.dataset, N)
+        alone = [d for d in here if count(==(group[d]), group) == 1]
+        if pass == 1 && !isempty(alone) && length(here) > 1 && size(θ, 1) > 1
+            # smeared by its own drift, perhaps: fitted by itself, which is kept where it gives a link
+            own = copy(θ)
+            _in_tasks(d -> findintra!(model.intra[d], smld, d, 100; skip_init = true), alone)
+            for d in alone, a in 1:D
+                own[2:end, d, a] = model.intra[d].dm[a].coefficients
+            end
+            (shifts_own, group_own) = _link_datasets(_placed(b, own), b.dataset, N)
+            linked = [d for d in alone if count(==(group_own[d]), group_own) > 1]
+            if !isempty(linked)
+                θ[2:end, linked, :] = own[2:end, linked, :]
+                (shifts, group) = (shifts_own, group_own)
+            end
+        end
+        θ[1, :, :] .+= shifts
+        held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
+        free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
+        θ = copy(_higher(b, held, free, pull))
+        length(unique(group[here])) == 1 && break
+    end
     (θ, pull) = _with_wide_pull(b, θ, free, pull, here)
     if length(unique(group[here])) > 1
         (more, group) = _link_on_beads(smld, _placed(b, θ), group)
