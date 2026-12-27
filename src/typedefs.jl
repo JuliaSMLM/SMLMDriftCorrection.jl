@@ -85,8 +85,8 @@ arguments; all fields have sensible defaults.
 | `quality` | `:singlepass` | Quality tier: `:fft`, `:singlepass`, `:iterative`, or `:joint` |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie |
 | `dataset_mode` | `:registered` | Inter-dataset algorithm: `:registered` (CC-primary) or `:continuous` (consecutive-chunk CC); `quality=:fft` ignores it except that chunking needs `:continuous` |
-| `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, the last taking the remainder. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning |
-| `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames); same restriction |
+| `chunk_frames` | `0` | Split datasets into chunks of about N frames (0 = no chunking): `round(n_frames / N)` equal chunks, the last taking the remainder. Only with `dataset_mode=:continuous`; registered mode ignores it with a warning. `quality=:joint` cuts in both modes, and chooses the length itself where neither this nor `n_chunks` is given |
+| `n_chunks` | `0` | Alternative: number of chunks per dataset (0 = use chunk_frames, 1 = whole datasets); same restriction |
 | `maxn` | `100` | Maximum neighbors for entropy calculation |
 | `max_iterations` | `10` | Iterations per attempt for `:iterative` mode (a run that has not converged is retried from its current model up to 3 times) |
 | `convergence_tol` | `0.001` | Convergence tolerance in μm for `:iterative` mode |
@@ -149,8 +149,8 @@ Supports warm start via `info.model`.
 - `history::Vector{Float64}`: Entropy after the singlepass start and after each kept iteration, per localization in nats like `entropy` (`:iterative` only; empty for the other tiers), each on the data and `maxn` of the call (with `auto_roi`, on the region the fit used; `entropy` is on the corrected output); a continuation's history starts at the entropy of the model it was given (of a `:fft` result, after the `:singlepass` fits that come first); a continuous pass that raised the entropy is undone and not listed; a registered one ends with the entropy of the model returned (its shifts between datasets and the intra models with the lower entropy)
 - `roi_indices::Union{Nothing, Vector{Int}}`: Indices used for ROI subsampling (nothing if not used, including when the region leaves frames of a dataset without localizations and all localizations are fit, and for every continuation)
 - `dataset_mode::Symbol`: Dataset mode used for fitting (default `:registered`)
-- `chunk_frames::Int`: Frames per chunk requested for continuous mode (default `0`)
-- `n_chunks::Int`: Chunks per dataset requested for continuous mode (default `0`)
+- `chunk_frames::Int`: Frames per chunk requested, or chosen by `quality=:joint` (default `0`)
+- `n_chunks::Int`: Chunks per dataset requested (default `0`)
 - `residual_correlation::NamedTuple`: Position-frame correlation diagnostic on corrected data.
   - `intra_summary`: `(mean_abs_corr_x, mean_abs_corr_y, mean_abs_corr_z)` — per-dataset average
   - `intra_per_dataset`: vector of `(dataset, n_locs, corr_x, corr_y, corr_z)` — flag bad datasets

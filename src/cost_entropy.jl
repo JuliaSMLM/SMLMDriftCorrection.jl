@@ -264,81 +264,92 @@ Select divergence function by name (3D).
     end
 end
 
+"`1:n` in parts for the threads to take in turn."
+_parts(n::Int) = collect(Iterators.partition(1:n, max(1, cld(n, 8 * Threads.nthreads()))))
+
+"The `k` nearest of `tree` to each column of `data`, the nearest first."
+_nearest(tree, data, k::Int) = reduce(vcat, fetch.([Threads.@spawn first(knn(tree, view(data, :, part), k, true)) for part in _parts(size(data, 2))]))
+
 """
-Entropy1 for 2D - sequential with minimal allocations.
+Entropy1 for 2D. The terms are found in parallel and added in order, so the value does not depend on the number of threads.
 
 # Arguments
 - idxs: Vector of neighbor indices from KNN
 - x, y: Localization positions
 - σ_x, σ_y: Localization uncertainties
 - divmethod: Divergence method ("KL", "Symmetric", "Bhattacharyya", "Mahalanobis")
-- kldiv: Pre-allocated work buffer of length >= maxn (optional)
 """
 function entropy1_2D(idxs::Vector{Vector{Int}},
                      x::Vector{T}, y::Vector{T},
                      σ_x::Vector{T}, σ_y::Vector{T};
-                     divmethod::String="KL",
-                     kldiv::Vector{T}=Vector{T}(undef, length(idxs[1]) - 1)) where {T<:Real}
+                     divmethod::String="KL") where {T<:Real}
 
     divfunc = select_divfunc_2D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
     log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
-    out = T(0)
+    terms = Vector{T}(undef, N)
 
-    @inbounds for i in 1:N
-        idx = idxs[i]
-        xi, yi = x[i], y[i]
-        sxi, syi = σ_x[i], σ_y[i]
+    Threads.@threads for part in _parts(N)
+        kldiv = Vector{T}(undef, maxn)
+        @inbounds for i in part
+            idx = idxs[i]
+            xi, yi = x[i], y[i]
+            sxi, syi = σ_x[i], σ_y[i]
 
-        j = 0
-        for jj in idx  # skip the query by identity (coincident points can come first)
-            j == maxn && break
-            jj == i && continue
-            j += 1
-            kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
+            j = 0
+            for jj in idx  # skip the query by identity (coincident points can come first)
+                j == maxn && break
+                jj == i && continue
+                j += 1
+                kldiv[j] = -divfunc(xi, yi, sxi, syi, x[jj], y[jj], σ_x[jj], σ_y[jj])
+            end
+
+            terms[i] = _logsumexp_self(kldiv, maxn) - log_maxn
         end
-
-        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
+    out = foldl(+, terms; init = T(0))
 
     # weight 1/N of the mixture: out sums log((1 + Σ)/(maxn + 1)), so add log(N/(maxn + 1))
     return _component_entropy_mean(σ_x, σ_y) - out / N + log(T(N) / T(maxn + 1))
 end
 
 """
-Entropy1 for 3D - sequential with minimal allocations.
+Entropy1 for 3D, as `entropy1_2D`.
 """
 function entropy1_3D(idxs::Vector{Vector{Int}},
                      x::Vector{T}, y::Vector{T}, z::Vector{T},
                      σ_x::Vector{T}, σ_y::Vector{T}, σ_z::Vector{T};
-                     divmethod::String="KL",
-                     kldiv::Vector{T}=Vector{T}(undef, length(idxs[1]) - 1)) where {T<:Real}
+                     divmethod::String="KL") where {T<:Real}
 
     divfunc = select_divfunc_3D(divmethod)
     maxn = length(idxs[1]) - 1
     N = length(x)
     log_maxn = log(T(maxn + 1))  # maxn neighbors and the localization itself
 
-    out = T(0)
+    terms = Vector{T}(undef, N)
 
-    @inbounds for i in 1:N
-        idx = idxs[i]
-        xi, yi, zi = x[i], y[i], z[i]
-        sxi, syi, szi = σ_x[i], σ_y[i], σ_z[i]
+    Threads.@threads for part in _parts(N)
+        kldiv = Vector{T}(undef, maxn)
+        @inbounds for i in part
+            idx = idxs[i]
+            xi, yi, zi = x[i], y[i], z[i]
+            sxi, syi, szi = σ_x[i], σ_y[i], σ_z[i]
 
-        j = 0
-        for jj in idx  # skip the query by identity (coincident points can come first)
-            j == maxn && break
-            jj == i && continue
-            j += 1
-            kldiv[j] = -divfunc(xi, yi, zi, sxi, syi, szi,
-                               x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
+            j = 0
+            for jj in idx  # skip the query by identity (coincident points can come first)
+                j == maxn && break
+                jj == i && continue
+                j += 1
+                kldiv[j] = -divfunc(xi, yi, zi, sxi, syi, szi,
+                                   x[jj], y[jj], z[jj], σ_x[jj], σ_y[jj], σ_z[jj])
+            end
+
+            terms[i] = _logsumexp_self(kldiv, maxn) - log_maxn
         end
-
-        out += _logsumexp_self(kldiv, maxn) - log_maxn
     end
+    out = foldl(+, terms; init = T(0))
 
     return _component_entropy_mean(σ_x, σ_y, σ_z) - out / N + log(T(N) / T(maxn + 1))
 end
@@ -390,10 +401,8 @@ function ub_entropy(x::Vector{T}, y::Vector{T},
     end
 
     kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, maxn + 1, true)
-
-    kldiv = Vector{T}(undef, maxn)
-    entropy1_2D(idxs, x, y, σ_x, σ_y; divmethod=divmethod, kldiv=kldiv)
+    idxs = _nearest(kdtree, data, maxn + 1)
+    entropy1_2D(idxs, x, y, σ_x, σ_y; divmethod=divmethod)
 end
 
 """
@@ -421,10 +430,8 @@ function ub_entropy(x::Vector{T}, y::Vector{T}, z::Vector{T},
     end
 
     kdtree = KDTree(data; leafsize=10)
-    idxs, _ = knn(kdtree, data, maxn + 1, true)
-
-    kldiv = Vector{T}(undef, maxn)
-    entropy1_3D(idxs, x, y, z, σ_x, σ_y, σ_z; divmethod=divmethod, kldiv=kldiv)
+    idxs = _nearest(kdtree, data, maxn + 1)
+    entropy1_3D(idxs, x, y, z, σ_x, σ_y, σ_z; divmethod=divmethod)
 end
 
 """

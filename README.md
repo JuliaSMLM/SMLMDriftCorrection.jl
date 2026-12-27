@@ -42,7 +42,7 @@ For complete SMLM workflows (detection + fitting + frame-connection + drift corr
 | `quality` | `:singlepass` | Quality tier (`:fft`, `:singlepass`, `:iterative`, `:joint`) |
 | `degree` | `2` | Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie |
 | `dataset_mode` | `:registered` | Multi-dataset handling (`:registered` or `:continuous`) |
-| `chunk_frames` | `0` | Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning) |
+| `chunk_frames` | `0` | Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning). `:joint` chooses the length itself, in both modes |
 | `n_chunks` | `0` | Alternative: number of chunks per dataset |
 | `maxn` | `100` | Maximum neighbors for entropy calculation |
 | `max_iterations` | `10` | Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times |

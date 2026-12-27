@@ -20,6 +20,13 @@ function drifting(seed; ndims = 2, ndatasets = 5, nframes = 1000, density = 1.0,
     return DC.applydrift(smld, model), truth
 end
 
+"The first localization of every blink, with their true positions: what joining the blinks over frames leaves, but for the precision."
+function first_of_blinks(smld, truth)
+    seen = Set((e.track_id, e.dataset, e.frame) for e in smld.emitters)
+    keep = [!((e.track_id, e.dataset, e.frame - 1) in seen) for e in smld.emitters]
+    return DC.filter_emitters(smld, keep), truth[keep]
+end
+
 "Rms distance (μm) along each axis of the corrected localizations from the true positions, one common shift taken off."
 function left(corrected, truth)
     off = reduce(hcat, [[getproperty(e, a) for a in (:x, :y, :z)[1:length(p)]] .- p for (e, p) in zip(corrected.emitters, truth)])
@@ -42,9 +49,9 @@ end
 
 @testset "The gradient is that of the value, $ndims dimensions, $mode" for ndims in (2, 3), mode in (:registered, :continuous)
     (smld, _) = drifting(6; ndims, ndatasets = 3, density = 0.3)
-    b = DC._Blinks(smld, DC.LegendrePolynomial(smld; degree = 2), mode == :continuous)
+    b = DC._Blinks(smld, DC.LegendrePolynomial(smld; degree = 2), mode == :continuous ? [1, 2] : Int[])
     at = [0.004 * sin(7.0i) for i in CartesianIndices((3, 3, ndims)) .|> i -> i[1] + 3i[2] + 9i[3]]
-    pull = ntuple(_ -> 0.003, ndims)
+    pull = DC._Pull(ntuple(_ -> 0.003, ndims), ntuple(_ -> 0.010, ndims))
     near = DC._near(b, DC._placed(b, at), 0.05, 250, 8)
     (_, gradient, solvers) = DC._look(b, near, at, 0.05, pull, true)
     value(θ) = first(DC._look(b, near, θ, 0.05, pull, false))
@@ -186,7 +193,7 @@ end
     (_, info) = driftcorrect(smld; quality = :joint)
     b = DC._Blinks(smld, info.model)
     θ = [k == 1 ? info.model.inter[d].dm[a] : info.model.intra[d].dm[a].coefficients[k-1] for k in 1:3, d in 1:5, a in 1:2]
-    (again, _, group) = DC._climb_again(b, θ, θ, collect(1:5), θ, collect(1:5), (0.003, 0.003))
+    (again, _, group) = DC._climb_again(b, θ, θ, collect(1:5), θ, collect(1:5), DC._Pull((0.003, 0.003), (Inf, Inf)))
     @test length(unique(group)) == 1
     @test maximum(abs, again .- θ) < 0.005         # with the least pull; the fit had widened it
 end
@@ -229,6 +236,57 @@ end
     (one, other) = (molecules(1), molecules(2))
     @test DC._shift_on_beads(one, other, 2) === nothing
     @test (@allocated DC._shift_on_beads(one, other, 2)) < 10_000_000
+end
+
+@testset "Datasets stay where they were where the data show no other place" begin
+    # the stage was put back to about 7 nm, and 40 localizations a dataset hardly return: each finds a chance match up to micrometers away
+    for seed in 1:3
+        (smld, truth) = first_of_blinks(drifting(seed; ndatasets = 20, density = 12.0, k_on = 0.0008, shift = 0.007, travel = 0.005)...)
+        (corrected, info) = driftcorrect(smld; quality = :joint)
+        @test maximum(left(corrected, truth)) < 1.1 * maximum(left(smld, truth))
+        @test maximum(d -> hypot((d.dm .- info.model.inter[1].dm)...), info.model.inter) < 0.060
+    end
+    # and where they show it, jumps of 100 nm are found
+    (smld, truth) = drifting(4; ndatasets = 10, k_on = 0.04, shift = 0.1)
+    @test maximum(left(driftcorrect(smld; quality = :joint)[1], truth)) < 0.006
+end
+
+@testset "Chunks chosen by the number of localizations" begin
+    frames(n_locs, n_frames) = DC._joint_chunk_frames(BasicSMLD([Emitter2DFit{Float64}(0.0, 0.0, 1.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)],
+        IdealCamera(1:64, 1:64, 0.1), n_frames, 1, Dict{String,Any}()), n_locs)
+    @test (frames(20_000, 5000), frames(5000, 5000), frames(500, 5000)) == (1000, 3000, 5000)
+    # a drift that a parabola over 8000 frames does not follow
+    (smld, truth) = drifting(5; ndatasets = 3, nframes = 8000, density = 0.3, k_on = 0.04)
+    foreach(e -> (e.x += 0.05 * sin(e.frame / 700); e.y += 0.05 * cos(e.frame / 900)), smld.emitters)
+    (corrected, info) = driftcorrect(smld; quality = :joint)
+    @test 3000 < info.chunk_frames <= 5000
+    @test info.model.ndatasets == 6
+    whole = driftcorrect(smld; quality = :joint, n_chunks = 1)
+    @test last(whole).model.ndatasets == 3
+    @test maximum(left(corrected, truth)) < 0.5 * maximum(left(first(whole), truth))
+    # the drift found corrects other localizations, whole datasets as they are
+    @test all(hypot(a.x - b.x, a.y - b.y) < 1e-9 && a.frame == b.frame && a.dataset == b.dataset
+              for (a, b) in zip(DC.correctdrift(smld, info).emitters, corrected.emitters))
+    short = typeof(smld)(smld.emitters[1:10], smld.camera, 1000, 3, smld.metadata)
+    @test_throws "these localizations have" DC.correctdrift(short, info)
+    @test_throws "warm_start=info.model" driftcorrect(smld, info)
+end
+
+@testset "Beads joined over a whole dataset are not cut" begin
+    # datasets of 8000 frames that share only three such beads: the chunks chosen would have one place of a bead for all of them
+    Random.seed!(6)
+    offsets = [(0.0, 0.0), (0.12, -0.07), (-0.05, 0.16)]
+    emitters = Emitter2DFit{Float64}[]
+    for (d, (u, v)) in enumerate(offsets)
+        append!(emitters, [Emitter2DFit{Float64}(x + u, y + v, 1000.0, 0.0, 0.0003, 0.0003, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset = d) for (x, y) in [(2.0, 3.0), (5.0, 1.5), (3.5, 5.0)]])
+        for _ in 1:300                 # molecules of this dataset alone, each seen three times
+            (x, y) = 1 .+ 4.4 .* (rand(), rand())
+            append!(emitters, [Emitter2DFit{Float64}(x + u + 0.1 * (f / 8000 - 0.5) + 0.01 * randn(), y + v + 0.01 * randn(), 1000.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = f, dataset = d) for f in rand(1:8000, 3)])
+        end
+    end
+    (_, info) = driftcorrect(BasicSMLD(emitters, IdealCamera(1:64, 1:64, 0.1), 8000, 3, Dict{String,Any}()); quality = :joint)
+    @test info.model.ndatasets == 3
+    @test all(d -> hypot((info.model.inter[d].dm .- offsets[d])...) < 0.004, 1:3)
 end
 
 @testset "Settings" begin

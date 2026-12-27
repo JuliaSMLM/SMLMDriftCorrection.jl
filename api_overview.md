@@ -34,11 +34,11 @@ The `:iterative` tier converges when both inter and intra parameter changes fall
 Configuration for drift correction. All parameters have sensible defaults.
 
 **Fields:**
-- `quality::Symbol = :singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`)
+- `quality::Symbol = :singlepass`: Quality tier (`:fft`, `:singlepass`, `:iterative`, or `:joint`: one fit of all shifts and drifts together, for sparse data and for dense movies)
 - `degree::Int = 2`: Legendre polynomial degree for intra-dataset drift. A drift it cannot follow leaves part of the data off (with a warning): chunk one long movie
 - `dataset_mode::Symbol = :registered`: Multi-dataset handling (`:registered` or `:continuous`)
-- `chunk_frames::Int = 0`: Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning)
-- `n_chunks::Int = 0`: Alternative: number of chunks per dataset
+- `chunk_frames::Int = 0`: Split datasets into chunks of about N frames (continuous mode; registered mode ignores it with a warning; `:joint` cuts in both modes and chooses the length itself)
+- `n_chunks::Int = 0`: Alternative: number of chunks per dataset (1: whole datasets)
 - `maxn::Int = 100`: Maximum neighbors for entropy calculation
 - `max_iterations::Int = 10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol::Float64 = 0.001`: Convergence tolerance (μm) for `:iterative` mode
@@ -246,8 +246,9 @@ Combined intra + inter drift model using Legendre polynomial basis.
 ```julia
 applydrift(smld::SMLD, model::AbstractIntraInter) -> SMLD
 correctdrift(smld::SMLD, model::AbstractIntraInter) -> SMLD
+correctdrift(smld::SMLD, info::DriftInfo) -> SMLD
 ```
-Apply or correct drift using a model. `correctdrift` is the inverse of `applydrift`.
+Apply or correct drift using a model. `correctdrift` is the inverse of `applydrift`. With the `info` of a `driftcorrect` it corrects other localizations of the same datasets, also where the fit was cut into chunks.
 
 ### findshift
 ```julia

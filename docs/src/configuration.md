@@ -25,7 +25,7 @@ The `quality` parameter selects the algorithm:
 - **`:fft`** -- Fast cross-correlation of histogram images. No intra-dataset correction. Best for quick previews or very large datasets. It ignores `dataset_mode`.
 - **`:singlepass`** (default) -- One pass of entropy-based intra-dataset correction followed by cross-correlation-seeded, entropy-refined inter-dataset alignment. Good balance of speed and accuracy.
 - **`:iterative`** -- Iterates intra and inter correction until both parameter changes fall below `convergence_tol` or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy). `max_iterations` is the number of iterations per attempt; a run that has not converged is retried from its current model up to 3 times.
-- **`:joint`** -- Fits the drift within all datasets and the shifts between them together, on the localizations of all datasets at once. The most accurate tier on sparse data, where a dataset by itself holds too few localizations to show its drift, and usually the fastest that corrects drift within datasets (not where few datasets can be linked to each other). Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)): every localization counts as one independent observation. Take out bright places that are fixed on the camera, such as hot pixels: in data with about as few true localizations the fit can follow them instead of the sample. `maxn`, `max_iterations` and `convergence_tol` do not apply to it.
+- **`:joint`** -- Fits the drift within all datasets and the shifts between them together, on the localizations of all datasets at once. The most accurate tier on sparse data, where a dataset by itself holds too few localizations to show its drift, and usually the fastest that corrects drift within datasets (not where few datasets can be linked to each other). Join the localizations of each blink over frames first ([SMLMFrameConnection.jl](https://github.com/JuliaSMLM/SMLMFrameConnection.jl)): every localization counts as one independent observation. Take out bright places that are fixed on the camera, such as hot pixels: in data with about as few true localizations the fit can follow them instead of the sample. It cuts the datasets into chunks itself (see [Chunking](@ref)). Where the data show no other place for a dataset, it stays where it was measured: with few localizations that hardly return, the answer is close to no correction. `maxn`, `max_iterations` and `convergence_tol` do not apply to it.
 
 ### Dataset Modes
 
@@ -36,13 +36,13 @@ The `dataset_mode` parameter selects the inter-dataset algorithm. In `:iterative
 
 No tier but `:joint` applies a cross-correlation shift with a component over 5 μm; `:joint` takes any that stands out clearly. Registered `:singlepass` and `:iterative`, and `:fft` regardless of `dataset_mode`, warn once per dataset per call when a dropped CC overlaps clearly better than the shift the dataset ends with, indicating a likely collection failure (the stage moved between acquisitions). Continuous `:singlepass` and `:iterative` drop such a boundary CC and fall back to endpoint chaining at that boundary without a warning. See [Theory and Workflow](@ref "Theory and Workflow") for the alignment rules.
 
-### Chunking (Continuous Mode)
+### Chunking
 
 A drift that a polynomial of the chosen `degree` cannot follow (for example a line plus one wave over the movie) is not fitted by the closest polynomial: the fit makes as many localizations compact as it can, so the result can be right for part of the movie and tens of nm off for the rest, and in such cases it can be worse than no correction. This concerns above all one long movie at the default settings, which do not chunk. A finished correction is checked for it, with a warning (see [Check of the Corrected Data](@ref)).
 
-For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning.
+For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning, except with `quality=:joint`.
 
-With `quality=:joint` a chunk needs fewer, because every chunk is fitted to all others, and shorter chunks follow faster drift. A rule by the number of localizations per 1000 frames, after the blinks are joined: 1000 and more, chunks of 1000 frames; 250 to 1000, chunks of 2000 frames; fewer, no chunks and `degree=3`. Several datasets can be cut too: the tie between the end of one chunk and the start of the next gives way where the stage was moved between two datasets.
+`quality=:joint` cuts the datasets itself, in both dataset modes, unless one of the two is given: into chunks as short as hold 3000 localizations, but of 1000 to 5000 frames. So dense data are cut into chunks of 1000 frames, which follow faster drift, and datasets of a few thousand frames with few localizations stay whole. `n_chunks=1` keeps the datasets whole in any case. In registered mode the drift goes on from chunk to chunk within a dataset, not from one dataset to the next. A bead whose localizations were joined over the whole dataset has one position for all its chunks and is left out of the fit; if the datasets are not held together by molecules, they are fitted whole, with the beads. `info.chunk_frames` says what was chosen.
 
 For the default tier, for example:
 
@@ -138,18 +138,13 @@ traj = drift_trajectory(info.model; cumulative=true)
 
 ### Apply the Drift to Other Localizations
 
-The fitted model corrects any localizations with the same dataset and frame numbers, for example those left out of the fit:
+The drift found corrects any localizations with the same dataset and frame numbers, for example those left out of the fit. `others` needs the `n_frames` and `n_datasets` of the fitted data:
 
 ```julia
-others_corrected = SMLMDriftCorrection.correctdrift(others, info.model)
+others_corrected = SMLMDriftCorrection.correctdrift(others, info)
 ```
 
-After a run with chunks the model is numbered by chunks. Cut the other localizations the same way first, with the same setting; `others` needs the `n_frames` and `n_datasets` of the fitted data:
-
-```julia
-chunks = SMLMDriftCorrection.chunk_smld(others; chunk_frames = 2500).smld      # in the order of `others`, with dataset and frame numbers of the chunks
-others_corrected = SMLMDriftCorrection.correctdrift(chunks, info.model)
-```
+Pass `info`, not `info.model`: after a run with chunks the model is numbered by chunks, and `info` knows how the datasets were cut.
 
 ### Continuation
 

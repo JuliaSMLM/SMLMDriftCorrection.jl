@@ -47,16 +47,17 @@ struct _Blinks{D}
     dataset::Vector{Int}
     basis::Matrix{Float64}                  # 1 and the polynomials P_1 ... at the frame of each, or their mean over the frames of a joined bead
     usual::NTuple{D,Float64}                # variance of the distance between two usual localizations of one molecule
-    ends::Array{Float64,3}                  # 1 and the polynomials at the first and the last frame (coefficient, end, dataset) where each dataset goes on from the one before, else empty
+    ends::Array{Float64,3}                  # 1 and the polynomials at the first and the last frame (coefficient, end, dataset), empty where no dataset goes on from another
+    tied::Vector{Int}                       # the datasets from which the next one goes on
 end
 
-function _Blinks(smld::SMLD, model::LegendrePolynomial, continuous::Bool = false)
+function _Blinks(smld::SMLD, model::LegendrePolynomial, tied::Vector{Int} = Int[])
     return nDims(smld) == 3 ?
-        _Blinks([(Float64(e.x), Float64(e.y), Float64(e.z)) for e in smld.emitters], [abs2.(Float64.((e.σ_x, e.σ_y, e.σ_z))) for e in smld.emitters], smld, model, continuous) :
-        _Blinks([(Float64(e.x), Float64(e.y)) for e in smld.emitters], [abs2.(Float64.((e.σ_x, e.σ_y))) for e in smld.emitters], smld, model, continuous)
+        _Blinks([(Float64(e.x), Float64(e.y), Float64(e.z)) for e in smld.emitters], [abs2.(Float64.((e.σ_x, e.σ_y, e.σ_z))) for e in smld.emitters], smld, model, tied) :
+        _Blinks([(Float64(e.x), Float64(e.y)) for e in smld.emitters], [abs2.(Float64.((e.σ_x, e.σ_y))) for e in smld.emitters], smld, model, tied)
 end
 
-function _Blinks(at::Vector{NTuple{D,Float64}}, variance::Vector{NTuple{D,Float64}}, smld::SMLD, model::LegendrePolynomial, continuous::Bool) where {D}
+function _Blinks(at::Vector{NTuple{D,Float64}}, variance::Vector{NTuple{D,Float64}}, smld::SMLD, model::LegendrePolynomial, tied::Vector{Int}) where {D}
     last_frames = _last_frames(smld, _worth(smld), [_frame_count(intra) for intra in model.intra]; begun = 0.05)
     variance = map(variance, smld.emitters, last_frames) do v, e, last_frame
         part = (last_frame - e.frame + 1) / _frame_count(model.intra[e.dataset])
@@ -72,9 +73,21 @@ function _Blinks(at::Vector{NTuple{D,Float64}}, variance::Vector{NTuple{D,Float6
         basis[:, i] = (S[:, last_frames[i] + 1] .- S[:, e.frame]) ./ (last_frames[i] - e.frame + 1)
     end
     usual = ntuple(a -> 2 * median(v[a] for v in variance), D)
-    ends = continuous ? stack([[ones(1, 2); _legendre_basis(intra.dm[1], (1, _frame_count(intra)))] for intra in model.intra]) : zeros(0, 0, 0)
-    return _Blinks{D}(at, variance, [e.dataset for e in smld.emitters], basis, usual, ends)
+    ends = !isempty(tied) ? stack([[ones(1, 2); _legendre_basis(intra.dm[1], (1, _frame_count(intra)))] for intra in model.intra]) : zeros(0, 0, 0)
+    return _Blinks{D}(at, variance, [e.dataset for e in smld.emitters], basis, usual, ends, tied)
 end
+
+"""
+Sizes (μm, one for each axis) of the pull on the coefficients of the drift `within` datasets and of that on the shifts that take the datasets
+`apart` from where they were measured. The least-squares step and the value take both from here; `Inf` is none.
+"""
+struct _Pull{D}
+    within::NTuple{D,Float64}
+    apart::NTuple{D,Float64}
+end
+
+"The size of the pull on coefficient `m` of dataset `d`. A chunk that goes on from another is held by that, not by where it was measured."
+_size(b::_Blinks, pull::_Pull, m::Int, d::Int, a::Int) = m > 1 ? pull.within[a] : d - 1 in b.tied ? Inf : pull.apart[a]
 
 "`f` of each of `items`, each in a task of its own: they take unequal time."
 _in_tasks(f, items) = fetch.([Threads.@spawn f(item) for item in items])
@@ -185,16 +198,16 @@ What is maximized at `θ`, its gradient, and where `full` the factored matrices 
 every partner in the sum of its localization held, the best `θ` is that of a weighted linear least-squares problem over all
 datasets. Its step never lowers the value.
 """
-function _look(b::_Blinks{D}, near::_Near, θ::Array{Float64,3}, wide::Float64, pull::NTuple{D,Float64}, full::Bool) where {D}
+function _look(b::_Blinks{D}, near::_Near, θ::Array{Float64,3}, wide::Float64, pull::_Pull{D}, full::Bool) where {D}
     (K, N) = size(θ)
     at = _placed(b, θ)
     gradients = [zeros(K, N, D) for _ in near.parts]
     matrices = [full ? zeros(K, N, K, N, D) : zeros(0, 0, 0, 0, 0) for _ in near.parts]
     values = _in_tasks(q -> _add_part!(matrices[q], gradients[q], q, near, b, at, wide), eachindex(near.parts))
-    held = [m == 1 ? 0.0 : 2 / (pull[a]^2 + θ[m, d, a]^2) for m in 1:K, d in 1:N, a in 1:D]
-    value = sum(values) - sum(log1p(abs2(θ[m, d, a] / pull[a])) for m in 2:K, d in 1:N, a in 1:D; init = 0.0)
+    held = [2 / (_size(b, pull, m, d, a)^2 + θ[m, d, a]^2) for m in 1:K, d in 1:N, a in 1:D]
+    value = sum(values) - sum(log1p(abs2(θ[m, d, a] / _size(b, pull, m, d, a))) for m in 1:K, d in 1:N, a in 1:D)
     gradient = sum(gradients) .- held .* θ
-    for d in 1:size(b.ends, 3)-1, a in 1:D                  # from chunk to chunk
+    for d in b.tied, a in 1:D                               # from chunk to chunk
         (last_of, first_of) = (b.ends[:, 2, d], b.ends[:, 1, d+1])
         gap = dot(last_of, view(θ, :, d, a)) - dot(first_of, view(θ, :, d + 1, a))
         value -= log1p(abs2(gap / _GAP))
@@ -222,7 +235,7 @@ end
 Climbs from the coefficients `θ` to the highest value near them, through `stages` of ever narrower distances. The steps are quasi-Newton
 (L-BFGS over the last eight) on top of the least-squares step, which alone creeps where localizations have many partners.
 """
-function _climb(b::_Blinks{D}, θ::Array{Float64,3}, stages::Vector{_Stage}, pull::NTuple{D,Float64}) where {D}
+function _climb(b::_Blinks{D}, θ::Array{Float64,3}, stages::Vector{_Stage}, pull::_Pull{D}) where {D}
     n_parts = clamp(2^26 ÷ (length(view(θ, :, :, 1))^2 * D), 4, 32)        # each part has its own matrix: at most 0.5 GB in all
     for (wide, steps, most, stop) in stages
         near = _near(b, _placed(b, θ), wide, most, n_parts)
@@ -260,7 +273,7 @@ function _climb(b::_Blinks{D}, θ::Array{Float64,3}, stages::Vector{_Stage}, pul
 end
 
 "What `_climb` maximizes at `θ`."
-function _height(b::_Blinks{D}, θ::Array{Float64,3}, pull::NTuple{D,Float64}) where {D}
+function _height(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}) where {D}
     near = _near(b, _placed(b, θ), 0.0, _MOST_PARTNERS, 32)
     return first(_look(b, near, θ, 0.0, pull, false))
 end
@@ -271,7 +284,7 @@ end
 The higher of two climbs: `held`, with the pull from the start, which can hold real drift at zero, and `free`, without it at first, in which a dataset
 with few localizations takes the drift that chance favors. Where `held` is the higher one, a dataset still takes the drift of `free` if that alone gains.
 """
-function _higher(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, pull::NTuple{D,Float64}) where {D}
+function _higher(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, pull::_Pull{D}) where {D}
     free = copy(free)
     free[1, :, :] .-= median(free[1, :, :] .- held[1, :, :]; dims = 1)              # a common shift of all changes nothing
     differ = [d for d in axes(held, 2) if maximum(abs, held[2:end, d, :] .- free[2:end, d, :]; init = 0.0) > _PULL]
@@ -288,37 +301,29 @@ function _higher(b::_Blinks{D}, held::Array{Float64,3}, free::Array{Float64,3}, 
 end
 
 "The higher of the two climbs from `θ` moved by `shifts` (`_higher`), and the one without the pull at first."
-function _climb_from(b::_Blinks{D}, θ::Array{Float64,3}, shifts::Matrix{Float64}, pull::NTuple{D,Float64}) where {D}
+function _climb_from(b::_Blinks{D}, θ::Array{Float64,3}, shifts::Matrix{Float64}, pull::_Pull{D}) where {D}
     θ = copy(θ)
     θ[1, :, :] .+= shifts
     held = _climb(b, _climb(b, θ, _FIND, pull), _NEAR, pull)
-    free = _climb(b, _climb(b, θ, _FIND, ntuple(_ -> Inf, Val(D))), _NEAR, pull)
+    free = _climb(b, _climb(b, θ, _FIND, _Pull(ntuple(_ -> Inf, Val(D)), pull.apart)), _NEAR, pull)
     return copy(_higher(b, held, free, pull)), free
 end
 
 """
     _climb_again(b, θ, free, group, start, datasets, pull) -> (θ, free, group)
 
-Links the datasets again from the coefficients `start` and climbs from there. The higher result is taken, and in it every one of `datasets` as
-the other has it where that is higher still: a few localizations can be linked by chance to a place micrometers off. A link of either
+Links the datasets again from the coefficients `start` and climbs from there. The more likely result is taken, and in it every one of `datasets` as
+the other has it where that is more likely still (`_mixed`): a few localizations can be linked by chance to a place micrometers off. A link of either
 result counts for the datasets that are in the end where it put them.
 """
-function _climb_again(b::_Blinks{D}, θ::Array{Float64,3}, free::Array{Float64,3}, group::Vector{Int}, start::Array{Float64,3}, datasets::Vector{Int}, pull::NTuple{D,Float64}) where {D}
+function _climb_again(b::_Blinks{D}, θ::Array{Float64,3}, free::Array{Float64,3}, group::Vector{Int}, start::Array{Float64,3}, datasets::Vector{Int}, pull::_Pull{D}) where {D}
     (shifts, new_group) = _link_datasets(_placed(b, start), b.dataset, length(group))
     (new, new_free) = _climb_from(b, start, shifts, pull)
     by = median(new[1, :, :] .- θ[1, :, :]; dims = 1)       # a common shift of all changes nothing
     new[1, :, :] .-= by
     new_free[1, :, :] .-= by
-    (old_height, new_height) = (_height(b, θ, pull), _height(b, new, pull))
-    (best, other, high) = new_height > old_height ? (new, θ, new_height) : (θ, new, old_height)
-    (best, best_free) = (copy(best), new_height > old_height ? new_free : free)
-    for d in datasets
-        maximum(abs, best[:, d, :] .- other[:, d, :]) > _PULL || continue
-        next = copy(best)
-        next[:, d, :] = other[:, d, :]
-        value = _height(b, next, pull)
-        value > high && ((best, best_free, high) = (next, next, value))
-    end
+    (best, _) = _mixed(b, θ, new, pull, datasets)
+    best_free = best === θ ? free : best === new ? new_free : best
     linked = collect(eachindex(group))
     for (links, result) in ((group, θ), (new_group, new)), g in unique(links)
         there = [d for d in eachindex(links) if links[d] == g && maximum(abs, best[1, d, :] .- result[1, d, :]) < _LINK_BIN]
@@ -331,8 +336,13 @@ end
 The size of the pull along each axis that the coefficients `θ` ask for: half of them are smaller than the scale of a Cauchy distribution. Drift that
 most datasets have widens the pull; that of a few does not, nor does noise as long as the pull starts at its least size.
 """
-_pull(θ::Array{Float64,3}, here::Vector{Int}, ::Val{D}) where {D} =
-    ntuple(a -> size(θ, 1) == 1 ? _PULL : max(_PULL, median(vec(abs.(θ[2:end, here, a])))), Val(D))
+function _pull(θ::Array{Float64,3}, here::Vector{Int}, pull::_Pull{D}) where {D}
+    within = ntuple(a -> size(θ, 1) == 1 ? pull.within[a] : max(pull.within[a], median(vec(abs.(θ[2:end, here, a])))), Val(D))
+    return _Pull(within, _shift_size(θ, here, pull))
+end
+
+"The same for the pull on the shifts of the datasets `apart`."
+_shift_size(θ::Array{Float64,3}, apart::Vector{Int}, pull::_Pull{D}) where {D} = ntuple(a -> max(pull.apart[a], median(abs.(θ[1, apart, a] .- median(θ[1, apart, a])))), Val(D))
 
 """
     _with_wide_pull(b, θ, free, pull, here) -> (θ, pull)
@@ -340,17 +350,154 @@ _pull(θ::Array{Float64,3}, here::Vector{Int}, ::Val{D}) where {D} =
 `θ` and `pull`, or a climb from `free` with a pull 3 or 10 times as wide where that is more likely: a wide distribution of the drift gives every coefficient of
 the datasets `here` less probability, by the logarithm of its width, which large drift in most datasets makes up for and noise does not.
 """
-function _with_wide_pull(b::_Blinks{D}, θ::Array{Float64,3}, free::Array{Float64,3}, pull::NTuple{D,Float64}, here::Vector{Int}) where {D}
+function _with_wide_pull(b::_Blinks{D}, θ::Array{Float64,3}, free::Array{Float64,3}, pull::_Pull{D}, here::Vector{Int}) where {D}
     n = (size(θ, 1) - 1) * length(here) * D
     n == 0 && return θ, pull
     tries = [(_height(b, θ, pull), θ, pull)]
     for times in (3.0, 10.0)
-        wide = times .* pull
+        wide = _Pull(times .* pull.within, pull.apart)
         next = _climb(b, free, _NEAR, wide)
         push!(tries, (_height(b, next, wide) - n * log(times), next, wide))
     end
     (_, θ, pull) = argmax(first, tries)
     return θ, pull
+end
+
+"""
+    _or_as_measured(b, θ, pull, here) -> (θ, pull)
+
+Leaves the datasets `here` where they were measured, unless the data show another place: a few localizations that hardly return find
+a chance match for every dataset, up to micrometers away. The shifts get a pull of their own (`pull.apart`, the least size) and are climbed
+from `θ` and from no correction at all; of the two the higher is taken, and in it every dataset as the other has it where that is higher still.
+The size of the pull is the most likely one, as in `_with_wide_pull`: wider by steps of about three as long as that is more likely.
+"""
+function _or_as_measured(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}, here::Vector{Int}) where {D}
+    none = _Pull(pull.within, ntuple(_ -> Inf, Val(D)))
+    length(here) > 1 || return θ, none
+    apart = [d for d in here if !(d - 1 in b.tied)]         # a chunk that goes on from another is not free to be anywhere
+    θ = copy(θ)
+    θ[1, :, :] .-= median(θ[1, here, :]; dims = 1)
+    (likely, found, still, taken) = (-Inf, θ, zero(θ), (θ, pull))
+    for times in _WIDER
+        wide = length(apart) > 1 ? _Pull(pull.within, times .* pull.apart) : none
+        same = maximum(abs, found .- still) < 5e-4          # dense data: both have led to the same place, and one is enough
+        found = _climb(b, found, _NEAR, wide)
+        still = same ? found : _climb(b, still, _NEAR, wide)
+        (best, high) = _mixed(b, found, still, wide, here)
+        next = high - (length(apart) - 1) * D * log(times)
+        next > likely || break
+        (likely, taken) = (next, (best, wide))
+        length(apart) > 1 || break
+    end
+    return taken
+end
+
+"How many times wider than its least size the pull on the shifts can be: up to 3 μm."
+const _WIDER = (1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0)
+
+"What the pulls take off at `θ`: on the coefficients, on the shifts, and between the ends of chunks."
+function _pulled(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}) where {D}
+    pulled = sum(log1p(abs2(θ[m, d, a] / _size(b, pull, m, d, a))) for m in axes(θ, 1), d in axes(θ, 2), a in 1:D)
+    for d in b.tied, a in 1:D
+        pulled += log1p(abs2((dot(view(b.ends, :, 2, d), view(θ, :, d, a)) - dot(view(b.ends, :, 1, d + 1), view(θ, :, d + 1, a))) / _GAP))
+    end
+    return pulled
+end
+
+"""
+    _evidence(b, θ, pull) -> Float64
+
+The logarithm of how much more likely the localizations are where `θ` puts them than spread as the density around each of them is, less the pulls. A share of them
+(the most likely one) come from molecules seen again, each near the others of its molecule. Unlike `_height`, in which a pair counts at most log(4), a
+pair counts for more the fewer localizations there are around it to meet by chance.
+"""
+function _evidence(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}) where {D}
+    at = _placed(b, θ)
+    near = _near(b, at, 0.0, _MOST_PARTNERS, 32)
+    around = _density(at)
+    better = _in_tasks(eachindex(near.parts)) do q
+        map(enumerate(near.parts[q])) do (n, i)
+            (total, others) = (0.0, 0.0)
+            for r in near.first[q][n]:near.first[q][n+1]-1
+                j = near.partner[q][r]
+                v = b.variance[i] .+ b.variance[j]
+                close = near.stands[j] * exp(-sum(abs2.(at[i] .- at[j]) ./ v) / 2)
+                total += close / sqrt((2π)^D * prod(v))
+                others += close * 2^(D / 2)                 # one for each, in the mean
+            end
+            (total / around[i], others / (1 + others))
+        end
+    end
+    terms = reduce(vcat, better)
+    # of a molecule's localizations the first one is new, the others come with a density better than that around them
+    likely(share) = sum(((times, again),) -> again * log1p(share * (times - 1)) + (1 - again) * log1p(-share), terms)
+    return maximum(likely, 0.05:0.05:0.95) - _pulled(b, θ, pull)
+end
+
+"Localizations per μm (squared, cubed) around each position: the higher of that within about 0.4 and that within about 0.8 μm."
+function _density(at::Vector{NTuple{D,Float64}}) where {D}
+    density = zeros(length(at))
+    for side in (0.25, 0.5)
+        cell(p) = ntuple(a -> floor(Int32, p[a] / side), Val(D))
+        counts = Dict{NTuple{D,Int32},Int}()
+        foreach(p -> counts[cell(p)] = get(counts, cell(p), 0) + 1, at)
+        beside = CartesianIndices(ntuple(_ -> -1:1, Val(D)))
+        Threads.@threads for i in eachindex(at)
+            others = sum(get(counts, cell(at[i]) .+ Tuple(by), 0) for by in beside) - 1
+            density[i] = max(density[i], max(others, 1) / (3side)^D)
+        end
+    end
+    return density
+end
+
+"""
+    _mixed(b, x, y, pull, datasets) -> (θ, evidence)
+
+The more likely of `x` and `y` (`_evidence`), with every one of `datasets` as the other has it where that is more likely still.
+"""
+function _mixed(b::_Blinks{D}, x::Array{Float64,3}, y::Array{Float64,3}, pull::_Pull{D}, datasets::Vector{Int}) where {D}
+    evidence = _evidence(b, x, pull)
+    x === y && return x, evidence
+    of_other = _evidence(b, y, pull)
+    (best, other) = (x, y)
+    of_other > evidence && ((best, other, evidence) = (y, x, of_other))
+    for d in _worth_a_try(b, best, other, pull, datasets)
+        next = copy(best)
+        next[:, d, :] = other[:, d, :]
+        value = _evidence(b, next, pull)
+        value > evidence && ((best, evidence) = (next, value))
+    end
+    return best, evidence
+end
+
+"""
+Those of `datasets` that may be more likely where `other` has them, with the rest where `best` has it: judged by at most 1000 localizations of each and by a
+usual share of returning molecules, and left out only where that says clearly no. Each of the others costs `_mixed` a look at all the data.
+"""
+function _worth_a_try(b::_Blinks{D}, best::Array{Float64,3}, other::Array{Float64,3}, pull::_Pull{D}, datasets::Vector{Int}) where {D}
+    differ = [d for d in datasets if maximum(abs, best[:, d, :] .- other[:, d, :]) > _PULL]
+    isempty(differ) && return differ
+    (here, there) = (_placed(b, best), _placed(b, other))
+    (around, tree, reach) = (_density(here), KDTree(reduce(hcat, collect.(here))), 3 * sqrt(maximum(b.usual)))
+    members = [Int[] for _ in axes(best, 2)]
+    foreach(i -> push!(members[b.dataset[i]], i), eachindex(b.dataset))
+    function match(p, i)
+        total = 0.0
+        for j in inrange(tree, collect(p), reach)
+            b.dataset[j] == b.dataset[i] && continue
+            v = b.variance[i] .+ b.variance[j]
+            total += exp(-sum(abs2.(p .- here[j]) ./ v) / 2) / sqrt((2π)^D * prod(v))
+        end
+        return log1p(0.3 * (total / around[i] - 1))
+    end
+    pulled(θ, d) = sum(log1p(abs2(θ[m, d, a] / _size(b, pull, m, d, a))) for m in axes(θ, 1), a in 1:D)
+    tries = _in_tasks(differ) do d
+        some = members[d][1:cld(length(members[d]), 1000):end]
+        isempty(some) && return false
+        gain = sum(match(there[i], i) - match(here[i], i) for i in some) * length(members[d]) / length(some)
+        gain - pulled(other, d) + pulled(best, d) > -5
+    end
+    return differ[tries]
 end
 
 "The quasi-Newton step up the gradient `g` (the two loops of L-BFGS), with `first_step` in place of a multiple of the gradient."
@@ -410,15 +557,22 @@ function _link_datasets(at::Vector{NTuple{D,Float64}}, dataset::Vector{Int}, N::
     band = _link_band(dims)
     places(image) = rfft(Float32.(image .> 0))
     counts(image) = band .* rfft(log1p.(image ./ max(mean(image), eps(Float32))))
-    (seen, seen_on) = (Dict(d => places(images[d]) for d in here), Dict(d => counts(images[d]) for d in here))
+    seen = Dict(d => places(images[d]) for d in here)
     back = plan_irfft(seen[here[1]], dims[1])               # one plan for all: making one waits for the others, with every image held meanwhile
+    moved(image, by) = circshift(image, .-round.(Int, Tuple(by) ./ _LINK_BIN))
+    if _link_to_sum!(shifts, here, images, seen, counts, moved, back)
+        group[here] .= here[1]
+        D == 3 && _link_depths!(shifts, group, at, dataset)
+        shifts[here, :] .-= median(shifts[here, :]; dims = 1)
+        return shifts, group
+    end
+    seen_on = Dict(d => counts(images[d]) for d in here)
     link = Dict{Tuple{Int,Int},Tuple{Float64,NTuple{2,Float64}}}()
     pairs = [(k, l) for k in here for l in here if k < l]
     found = _in_tasks(((k, l),) -> _clear_shift(seen_on[k], seen[l], back), pairs)
     for ((k, l), (clear, by)) in zip(pairs, found)
         (link[k, l], link[l, k]) = ((clear, by), (clear, .-by))
     end
-    moved(image, by) = circshift(image, .-round.(Int, Tuple(by) ./ _LINK_BIN))
     (left, sums) = (copy(here), Dict{Int,Matrix{Float32}}())
     while !isempty(left)
         start = length(left) == 1 ? left[1] : argmax(k -> maximum(first(link[k, l]) for l in left if l != k), left)
@@ -461,6 +615,27 @@ function _link_datasets(at::Vector{NTuple{D,Float64}}, dataset::Vector{Int}, N::
         shifts[group.==g, :] .-= median(shifts[group.==g, :]; dims = 1)
     end
     return shifts, group
+end
+
+"""
+Links all datasets to the sum of those already linked, from the one with most places on, and returns whether every one of them was at least twice as
+clear as it has to be: dense data need no more, and of 100 pieces of a movie not all 4950 pairs are correlated. Else `shifts` is zero again.
+"""
+function _link_to_sum!(shifts::Matrix{Float64}, here::Vector{Int}, images, seen, counts, moved, back)
+    start = argmax(d -> count(>(0), images[d]), here)
+    (left, sum_of) = (filter(!=(start), here), copy(images[start]))
+    while !isempty(left)
+        on_all = counts(sum_of)
+        found = _in_tasks(l -> _clear_shift(on_all, seen[l], back), left)
+        sure = findall(>=(2 * _CLEAR), first.(found))
+        isempty(sure) && (shifts[here, 1:2] .= 0.0; return false)
+        for n in sure
+            shifts[left[n], 1:2] .= last(found[n])
+            sum_of .+= moved(images[left[n]], last(found[n]))
+        end
+        deleteat!(left, sure)
+    end
+    return true
 end
 
 "Filter of the correlations, in frequency: smoothed by 0.6 bins, less the same smoothed by 8 bins (0.4 μm)."
@@ -570,7 +745,26 @@ function _shift_on_beads(ref::SMLD, sd::SMLD, n_dims::Int)
 end
 
 """
-    _driftcorrect_joint!(model, smld, dataset_mode, verbose) -> (; iterations, converged, history)
+How many frames the chunks have into which the joint fit cuts the datasets unless told how: as few as hold 3000 of the `n` localizations, but from 1000
+to 5000. The shorter the chunks, the better they follow the drift, and the fewer localizations each of them has to go by.
+"""
+function _joint_chunk_frames(smld::SMLD, n::Int)
+    per_frame = n / max(1, smld.n_frames * length(unique(e.dataset for e in smld.emitters)))
+    return round(Int, clamp(3000 / max(per_frame, 1e-6), 1000, 5000))
+end
+
+"""
+Which localizations of `smld` last beyond the chunk of `chunk_info` that they are in: beads whose frames were joined over the dataset. Their position is
+the mean over several chunks, and none of these can use it.
+"""
+function _beyond_chunk(smld::SMLD, chunk_info)
+    last_frames = _last_frames(smld, _worth(smld), fill(smld.n_frames, smld.n_datasets); begun = 0.05)
+    chunk(frame) = min(chunk_info.n_chunks, (frame - 1) ÷ chunk_info.frames_per_chunk + 1)
+    return [chunk(last_frame) > chunk(e.frame) for (e, last_frame) in zip(smld.emitters, last_frames)]
+end
+
+"""
+    _driftcorrect_joint!(model, smld, dataset_mode, verbose; chunks_each = 1) -> (; iterations, converged, history, linked)
 
 Fits the polynomials of all datasets and the shifts between them together, and writes them into `model`: started from the shifts that link
 the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). A dataset that no link reaches can be smeared by its
@@ -580,8 +774,11 @@ Datasets that share no molecules but a few beads are linked after that (`_link_o
 again. In the end the partners are looked up again, the pull takes the size that the drift found asks for (`_pull`), and the climb is
 repeated until no coefficient moves by 0.03 nm.
 """
-function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, dataset_mode::Symbol, verbose::Int)
-    return _driftcorrect_joint!(model, smld, _Blinks(smld, model, dataset_mode == :continuous), verbose)
+function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, dataset_mode::Symbol, verbose::Int; chunks_each::Int = 1)
+    tied = [d for d in 1:model.ndatasets-1 if dataset_mode == :continuous || d % chunks_each != 0]
+    result = _driftcorrect_joint!(model, smld, _Blinks(smld, model, tied), verbose)
+    dataset_mode == :continuous && _normalize_continuous!(model)
+    return result
 end
 
 function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{D}, verbose::Int) where {D}
@@ -593,7 +790,7 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
     end
     here = sort!(unique(b.dataset))
     least = _PULL .* sqrt.(b.usual ./ minimum(b.usual))     # as many times larger as localizations are less precise along an axis, as in z
-    pull = least
+    pull = _Pull(least, ntuple(_ -> Inf, Val(D)))
     unlinked(group) = length(here) > 1 ? [d for d in here if count(==(group[d]), group) == 1] : Int[]
     (shifts, group) = _link_datasets(_placed(b, θ), b.dataset, N)
     start = θ
@@ -611,16 +808,18 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
         (θ, free, group) = _climb_again(b, θ, free, group, θ, here, pull)
     end
     (θ, pull) = _with_wide_pull(b, θ, free, pull, here)
-    if length(unique(group[here])) > 1
+    (θ, pull) = _or_as_measured(b, θ, _Pull(pull.within, least), here)
+    linked = length(unique(group[here])) == 1               # by molecules
+    if !linked
         (more, group) = _link_on_beads(smld, _placed(b, θ), group)
         if !all(iszero, more)
-            θ[1, :, :] .+= more
+            θ[1, :, :] .+= more                             # not judged by `_evidence`: a few beads are beyond doubt by a test of their own
             θ = _climb(b, θ, _NEAR[2:2], pull)              # from close by: with distances widened, thousands of molecules by chance outvote a few beads
         end
     end
     (rounds, converged) = (0, false)
     while !converged && rounds < 10
-        pull = max.(pull, _pull(θ, here, Val(D)))
+        pull = _pull(θ, here, pull)
         next = _climb(b, θ, _LAST, pull)
         moved = next .- θ
         moved[1, :, :] .-= median(moved[1, :, :]; dims = 1)
@@ -630,7 +829,6 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
         model.inter[d].dm[a] = θ[1, d, a] - θ[1, 1, a]
         model.intra[d].dm[a].coefficients .= θ[2:end, d, a]
     end
-    isempty(b.ends) || _normalize_continuous!(model)
     verbose > 0 && @info("SMLMDriftCorrection: joint fit of $N datasets in $(length(unique(group[here]))) linked group(s)")
-    return (iterations = rounds, converged, history = Float64[])
+    return (iterations = rounds, converged, history = Float64[], linked)
 end

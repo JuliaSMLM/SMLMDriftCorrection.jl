@@ -19,8 +19,10 @@ each dataset and a shift of each dataset.
     - `:continuous`: one acquisition split into files or chunks (consecutive-chunk CC)
 - `chunk_frames=0`: For continuous mode, split each dataset into chunks of about this many frames:
   `round(n_frames / chunk_frames)` equal chunks, the last taking the remainder (5999 frames
-  with `chunk_frames=4000` stay one chunk). Registered mode ignores it with a warning
-- `n_chunks=0`: Alternative to chunk_frames - specify number of chunks per dataset
+  with `chunk_frames=4000` stay one chunk). Registered mode ignores it with a warning, except
+  under `:joint`, which cuts the datasets of both modes, and chooses the length itself where
+  neither this nor `n_chunks` is given (`info.chunk_frames` says which)
+- `n_chunks=0`: Alternative to chunk_frames - specify number of chunks per dataset (1: datasets stay whole)
 - `maxn=100`: Maximum number of neighbors for entropy calculation (under `:joint` only that of `info.entropy`)
 - `max_iterations=10`: Iterations per attempt for `:iterative` mode; a run that has not converged is retried from its current model up to 3 times
 - `convergence_tol=0.001`: Convergence tolerance (μm) for `:iterative` mode
@@ -47,7 +49,7 @@ them, and they are corrected like the others.
 - `:fft`: Fast cross-correlation only (about 2 to 4 times faster than `:singlepass`; no drift within a dataset)
 - `:singlepass`: One pass of intra then inter correction (default). Intra is threaded per dataset; registered inter is threaded per dataset (continuous CC seeding is sequential, its refine threaded then sequential)
 - `:iterative`: Iterates intra↔inter until both inter and intra parameter changes fall below `convergence_tol`, or the entropy cost plateaus (relative improvement of its drift-dependent part < 1e-4, both dataset modes); a pass that raises the entropy ends the loop (continuous mode undoes it; registered mode keeps its shifts between datasets, which the overlap check chose, and its intra models only if they lower the entropy)
-- `:joint`: One fit of the drift within all datasets and of the shifts between them, on all localizations together, in 2D and 3D and in both dataset modes. The most accurate on sparse data, and faster than `:singlepass`. Join the localizations of each blink over frames first (SMLMFrameConnection.jl): each counts as an independent observation. Threaded; the answer does not depend on the number of threads
+- `:joint`: One fit of the drift within all datasets and of the shifts between them, on all localizations together, in 2D and 3D and in both dataset modes. The most accurate on sparse data, and usually faster than `:singlepass`. Cuts the datasets into chunks where they hold enough localizations; the model is then numbered by chunks (`SMLMDriftCorrection.correctdrift(others, info)` applies it to other localizations). A dataset for which the data show no other place stays where it was measured. Join the localizations of each blink over frames first (SMLMFrameConnection.jl): each counts as an independent observation. Threaded; the answer does not depend on the number of threads
 
 # Returns
 Tuple `(corrected_smld, info)` where `info::DriftInfo` contains:
@@ -147,20 +149,29 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
               maxlog=1)
     end
 
-    # Chunking applies to continuous mode only
-    if dataset_mode != :continuous && (chunk_frames > 0 || n_chunks > 0)
+    # Chunking applies to continuous mode only, and to the joint fit
+    if dataset_mode != :continuous && quality != :joint && (chunk_frames > 0 || n_chunks > 0)
         @warn("SMLMDriftCorrection: chunk_frames=$chunk_frames, n_chunks=$n_chunks ignored: " *
               "chunking requires dataset_mode=:continuous (got :$dataset_mode)")
     end
     # The fit sees only localizations it can use; the drift it finds is taken from all of them
     usable = _usable(smld; uncertainties = quality != :fft)
+    # The joint fit cuts the datasets itself unless told how
+    choose_chunks = quality == :joint && chunk_frames == 0 && n_chunks == 0
+    choose_chunks && (chunk_frames = _joint_chunk_frames(smld, count(usable)))
 
     chunk_info = nothing
     smld_work = smld
+    has_beads = false           # joined over more than a chunk, and so left out of the fit
 
-    if dataset_mode == :continuous && (chunk_frames > 0 || n_chunks > 0)
+    if (dataset_mode == :continuous || quality == :joint) && (chunk_frames > 0 || n_chunks > 0)
         chunk_info = chunk_smld(smld; chunk_frames=chunk_frames, n_chunks=n_chunks)
         smld_work = chunk_info.smld
+        if quality == :joint && chunk_info.n_chunks > 1
+            beads = usable .& _beyond_chunk(smld, chunk_info)
+            has_beads = any(beads)
+            usable .&= .!beads
+        end
 
         if verbose > 0
             @info("SMLMDriftCorrection: chunking into $(chunk_info.n_chunks) chunks per dataset " *
@@ -243,7 +254,12 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     elseif quality == :singlepass
         result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init, warned)
     elseif quality == :joint
-        result = _driftcorrect_joint!(driftmodel, smld_estimation, dataset_mode, verbose)
+        chunks_each = chunk_info === nothing ? 1 : chunk_info.n_chunks
+        result = _driftcorrect_joint!(driftmodel, smld_estimation, dataset_mode, verbose; chunks_each)
+        if choose_chunks && has_beads && !result.linked && dataset_mode == :registered
+            # the datasets may share only these beads
+            return driftcorrect(smld; quality, degree, dataset_mode, n_chunks = 1, maxn, warm_start, verbose, auto_roi, σ_loc, σ_target, roi_safety_factor)
+        end
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
                                           max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
@@ -275,7 +291,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     parts = Int[e.dataset for e in smld_fit.emitters]
     check = _slice_check(smld_judged, parts)
     _warn_slices(check, quality)
-    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned, dataset_mode == :registered ? driftmodel.intra : nothing)
+    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned, dataset_mode == :registered && driftmodel.ndatasets == smld.n_datasets ? driftmodel.intra : nothing)
     _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
 
     elapsed_s = (time_ns() - t_start) / 1e9
@@ -344,7 +360,8 @@ function driftcorrect(smld::SMLD, info::DriftInfo;
         throw(ArgumentError("Unknown dataset_mode: $dataset_mode. Use :registered or :continuous"))
     end
     if dataset_mode != :continuous && (chunk_frames > 0 || n_chunks > 0)
-        throw(ArgumentError("Cannot continue a chunked model in $dataset_mode mode; chunking requires :continuous"))
+        throw(ArgumentError("Cannot continue a chunked model in $dataset_mode mode; chunking requires :continuous. " *
+                            "To go on from a :joint result, call driftcorrect(smld; quality=:joint, warm_start=info.model)"))
     end
 
     # Deep copy to avoid modifying original
@@ -1617,6 +1634,21 @@ function _apply_final_corrections(smld_original::SMLD, smld_work::SMLD,
     else
         return correctdrift(smld_work, model)
     end
+end
+
+"""
+    correctdrift(smld, info::DriftInfo) -> smld
+
+Takes the drift that `driftcorrect` found, `info.model`, from other localizations with the same dataset and frame numbers, such as those left out
+of the fit. `smld` has the `n_frames` and `n_datasets` of the fitted data; where these were cut into chunks it is cut in the same way.
+"""
+function correctdrift(smld::SMLD, info::DriftInfo)
+    chunk_info = info.chunk_frames > 0 || info.n_chunks > 0 ? chunk_smld(smld; info.chunk_frames, info.n_chunks) : nothing
+    work = chunk_info === nothing ? smld : chunk_info.smld
+    counts = chunk_info === nothing ? fill(smld.n_frames, smld.n_datasets) : _chunk_frame_counts(chunk_info)
+    counts == _frame_count.(info.model.intra) ||
+        throw(ArgumentError("the drift was fitted to datasets or chunks of $(_frame_count.(info.model.intra)) frames, these localizations have $counts"))
+    return _apply_final_corrections(smld, work, info.model, chunk_info, info.dataset_mode)
 end
 
 """
