@@ -286,6 +286,19 @@ end
     @test (cut.chunk_frames, cut.n_chunks, cut.model.ndatasets) == (0, 2, 20)
     @test_throws "warm_start=info.model" driftcorrect(smld, cut)
 
+    # a stage that settles at the start of each dataset, and one dataset of few localizations; one precise localization can pass for a bead
+    (smld, _) = first_of_blinks(drifting(7; ndatasets = 4, nframes = 6000, density = 1.5, k_on = 0.04)...)
+    foreach(e -> e.x += 0.5 * (1 - exp(-e.frame / 1000)), smld.emitters)
+    seen = findall(e -> e.dataset == 3, smld.emitters)
+    smld = DC.filter_emitters(smld, setdiff(eachindex(smld.emitters), setdiff(seen, seen[round.(Int, range(1, length(seen), 60))])))
+    push!(smld.emitters, Emitter2DFit{Float64}(0.5, 0.5, 1000.0, 0.0, 0.0005, 0.0005, 1.0, 0.0; σ_xy = 0.0, frame = 3, dataset = 1))
+    fit(_, n) = DC._fit_drift(smld, DriftConfig(quality = :joint), trues(length(smld.emitters)), 0, n)
+    @test !fit(0, 3).only_beads
+    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), fit).chunk_frames in (1000, 2000)
+    # but no length in which that dataset loses its place, though all others gain
+    lose(_, n) = (f = fit(0, n); n > 1 && foreach(c -> f.driftmodel.inter[c].dm[1] += 0.4, 2n+1:3n); f)
+    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), lose).chunk_frames == 0
+
     # many localizations: chunks of 1000 frames at once
     many = BasicSMLD([Emitter2DFit{Float64}(1.0, 1.0, 1.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1) for f in repeat(1:5000, 4)],
         IdealCamera(1:64, 1:64, 0.1), 5000, 1, Dict{String,Any}())

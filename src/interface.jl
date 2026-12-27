@@ -230,7 +230,7 @@ end
     _fit_drift(smld, config, usable, chunk_frames, n_chunks) -> NamedTuple
 
 The fit of `driftcorrect` in chunks of `chunk_frames` frames or in `n_chunks` a dataset (0 and 0: whole datasets), on the localizations `usable`.
-Returns the model with what it was fitted to; `only_beads`: the joint fit left beads out, and the molecules do not tie the datasets.
+Returns the model with what it was fitted to; `only_beads`: the joint fit left beads out that a dataset needs which its molecules do not tie to the others.
 """
 function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool}, chunk_frames::Int, n_chunks::Int)
     (; quality, degree, dataset_mode, maxn, max_iterations, convergence_tol, warm_start, verbose,
@@ -238,14 +238,14 @@ function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool
 
     chunk_info = nothing
     smld_work = smld
-    has_beads = false           # joined over more than a chunk, and so left out of the fit
+    n_beads = zeros(Int, smld.n_datasets)       # joined over more than a chunk, and so left out of the fit
 
     if (dataset_mode == :continuous || quality == :joint) && (chunk_frames > 0 || n_chunks > 0)
         chunk_info = chunk_smld(smld; chunk_frames=chunk_frames, n_chunks=n_chunks)
         smld_work = chunk_info.smld
         if quality == :joint && chunk_info.n_chunks > 1
             beads = usable .& _beyond_chunk(smld, chunk_info)
-            has_beads = any(beads)
+            foreach(e -> n_beads[e.dataset] += 1, smld.emitters[beads])
             usable = usable .& .!beads
         end
 
@@ -335,7 +335,8 @@ function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool
                                           max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
     end
 
-    only_beads = quality == :joint && has_beads && !result.linked && smld.n_datasets > 1
+    # one precise localization that nothing follows at its place can pass for a bead; those that tie datasets are several in each
+    only_beads = quality == :joint && count(>=(2), n_beads) >= 2 && any(c -> n_beads[(c - 1) ÷ chunk_info.n_chunks + 1] >= 2, result.apart)
     whole = chunk_info === nothing || quality == :joint && chunk_info.n_chunks == 1
     return (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, result, warned, only_beads, uncovered,
             chunk_frames = whole ? 0 : chunk_frames, n_chunks = whole ? 0 : n_chunks)

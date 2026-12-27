@@ -412,6 +412,27 @@ The logarithm of how much more likely the localizations are where `θ` puts them
 pair counts for more the fewer localizations there are around it to meet by chance.
 """
 function _evidence(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}) where {D}
+    (matches, _) = _matches(b, θ)
+    return maximum(share -> sum(m -> _likely(m, share), matches), _SHARES) - _pulled(b, θ, pull)
+end
+
+"The shares of localizations from molecules seen again that `_evidence` tries."
+const _SHARES = 0.05:0.05:0.95
+
+"What a localization brings to `_evidence`: of a molecule's localizations the first one is new, the others come with a density `times` that around them."
+_likely((times, again), share) = again * log1p(share * (times - 1)) + (1 - again) * log1p(-share)
+
+"The evidence of each dataset's localizations, those of the others where they are, and no pulls (`_evidence`)."
+function _evidence_each(b::_Blinks, θ::Array{Float64,3})
+    (matches, order) = _matches(b, θ)
+    share = argmax(share -> sum(m -> _likely(m, share), matches), _SHARES)
+    each = zeros(maximum(b.dataset))
+    foreach((m, i) -> each[b.dataset[i]] += _likely(m, share), matches, order)
+    return each
+end
+
+"For each localization (in the order of the second result): how much denser the others are at its place than around it, and how many times its molecule is seen again."
+function _matches(b::_Blinks{D}, θ::Array{Float64,3}) where {D}
     at = _placed(b, θ)
     near = _near(b, at, 0.0, _MOST_PARTNERS, 32)
     around = _density(at)
@@ -428,10 +449,7 @@ function _evidence(b::_Blinks{D}, θ::Array{Float64,3}, pull::_Pull{D}) where {D
             (total / around[i], others / (1 + others))
         end
     end
-    terms = reduce(vcat, better)
-    # of a molecule's localizations the first one is new, the others come with a density better than that around them
-    likely(share) = sum(((times, again),) -> again * log1p(share * (times - 1)) + (1 - again) * log1p(-share), terms)
-    return maximum(likely, 0.05:0.05:0.95) - _pulled(b, θ, pull)
+    return reduce(vcat, better), reduce(vcat, near.parts)
 end
 
 "Localizations per μm (squared, cubed) around each position: the higher of that within about 0.4 and that within about 0.8 μm."
@@ -754,7 +772,7 @@ The fit in chunks of the length that the data ask for. `fit(chunk_frames, n_chun
 localizations to go by; how long they have to be depends on both. Datasets with fewer than 1000 localizations in 1000 frames are fitted whole first,
 since a chunk of few localizations finds no link; others in chunks that hold 3000, of 1000 to 5000 frames. Then shorter ones are tried, and
 taken where they make the corrected localizations more likely by `_EACH_COEFFICIENT` for every coefficient that they add; with many datasets the first length
-that does not ends it, since many chunks without links take long. A stage that settles gains 3 and more, ordinary drift 2 at most.
+that does not ends it, since many chunks without links take long. None is taken in which a dataset gets less likely. A stage that settles gains 3 and more, ordinary drift 2 at most.
 """
 function _likeliest_fit(smld::SMLD, usable::AbstractVector{Bool}, fit)
     D = nDims(smld)
@@ -765,17 +783,19 @@ function _likeliest_fit(smld::SMLD, usable::AbstractVector{Bool}, fit)
     numbers = unique(in_chunks(l) for l in (first_length, 5000, 2000, 1000) if l <= first_length)
     filter!(n -> n == numbers[1] || count(usable) >= 20 * n * n_here, numbers)          # of fewer, hardly a chunk finds a link
     length(numbers) == 1 && return _with_length(fit(0, numbers[1]))
-    (best, best_value) = (nothing, -Inf)
+    (best, best_value, best_each) = (nothing, -Inf, Float64[])
     for n in numbers
         fitted = fit(0, n)
         fitted.only_beads && best !== nothing && break
         corrected = _only(_apply_final_corrections(smld, fitted.smld_work, fitted.driftmodel, fitted.chunk_info, :registered), usable)
         b = _Blinks(corrected, LegendrePolynomial(corrected; degree = 0))
-        none = _Pull(ntuple(_ -> Inf, Val(D)), ntuple(_ -> Inf, Val(D)))
         n_coefficients = D * (fitted.driftmodel.intra[1].dm[1].degree + 1) * n * n_here
-        value = _evidence(b, zeros(1, corrected.n_datasets, D), none) - _EACH_COEFFICIENT * n_coefficients
-        if best === nothing || value > best_value
-            (best, best_value) = (fitted, value)
+        each = _evidence_each(b, zeros(1, corrected.n_datasets, D))
+        value = sum(each) - _EACH_COEFFICIENT * n_coefficients
+        # none may pay for the others: a dataset of few localizations can lose the place of a chunk. With all in place each gains.
+        lost = best !== nothing && any(((now, before),) -> before > 10 && now < 0.95 * before, zip(each, best_each))
+        if best === nothing || value > best_value && !lost
+            (best, best_value, best_each) = (fitted, value, each)
         elseif n * n_here > 20          # up to 20 chunks take about a second, and a length can miss a link that the next one finds
             break
         end
@@ -797,7 +817,7 @@ function _beyond_chunk(smld::SMLD, chunk_info)
 end
 
 """
-    _driftcorrect_joint!(model, smld, dataset_mode, verbose; chunks_each = 1) -> (; iterations, converged, history, linked)
+    _driftcorrect_joint!(model, smld, dataset_mode, verbose; chunks_each = 1) -> (; iterations, converged, history, apart)
 
 Fits the polynomials of all datasets and the shifts between them together, and writes them into `model`: started from the shifts that link
 the datasets (`_link_datasets`), climbed through ever narrower distances (`_higher`). A dataset that no link reaches can be smeared by its
@@ -842,8 +862,9 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
     end
     (θ, pull) = _with_wide_pull(b, θ, free, pull, here)
     (θ, pull) = _or_as_measured(b, θ, _Pull(pull.within, least), here)
-    linked = length(unique(group[here])) == 1               # by molecules
-    if !linked
+    main = argmax(g -> count(==(g), group[here]), group[here])
+    apart = filter(d -> group[d] != main, here)             # not linked by molecules
+    if !isempty(apart)
         (more, group) = _link_on_beads(smld, _placed(b, θ), group)
         if !all(iszero, more)
             θ[1, :, :] .+= more                             # not judged by `_evidence`: a few beads are beyond doubt by a test of their own
@@ -863,5 +884,5 @@ function _driftcorrect_joint!(model::LegendrePolynomial, smld::SMLD, b::_Blinks{
         model.intra[d].dm[a].coefficients .= θ[2:end, d, a]
     end
     verbose > 0 && @info("SMLMDriftCorrection: joint fit of $N datasets in $(length(unique(group[here]))) linked group(s)")
-    return (iterations = rounds, converged, history = Float64[], linked)
+    return (iterations = rounds, converged, history = Float64[], apart)
 end
