@@ -744,14 +744,47 @@ function _shift_on_beads(ref::SMLD, sd::SMLD, n_dims::Int)
     return precise.chance < _SURE ? precise.shift : nothing
 end
 
+"How much more likely every further coefficient has to make the localizations (`_evidence`) for shorter chunks to be taken."
+const _EACH_COEFFICIENT = 2.5
+
 """
-How many frames the chunks have into which the joint fit cuts the datasets unless told how: as few as hold 3000 of the `n` localizations, but from 1000
-to 5000. The shorter the chunks, the better they follow the drift, and the fewer localizations each of them has to go by.
+    _likeliest_fit(smld, usable, fit) -> what `fit` returns
+
+The fit in chunks of the length that the data ask for. `fit(chunk_frames, n_chunks)` fits. Shorter chunks follow faster drift, and each has fewer
+localizations to go by; how long they have to be depends on both. Datasets with fewer than 1000 localizations in 1000 frames are fitted whole first,
+since a chunk of few localizations finds no link; others in chunks that hold 3000, of 1000 to 5000 frames. Then shorter ones are tried, and
+taken where they make the corrected localizations more likely by `_EACH_COEFFICIENT` for every coefficient that they add; with many datasets the first length
+that does not ends it, since many chunks without links take long. A stage that settles gains 3 and more, ordinary drift 2 at most.
 """
-function _joint_chunk_frames(smld::SMLD, n::Int)
-    per_frame = n / max(1, smld.n_frames * length(unique(e.dataset for e in smld.emitters)))
-    return round(Int, clamp(3000 / max(per_frame, 1e-6), 1000, 5000))
+function _likeliest_fit(smld::SMLD, usable::AbstractVector{Bool}, fit)
+    D = nDims(smld)
+    n_here = length(unique(e.dataset for e in smld.emitters))
+    per_frame = count(usable) / max(1, smld.n_frames * n_here)
+    first_length = per_frame < 1 ? smld.n_frames : clamp(3000 / per_frame, 1000, 5000)
+    in_chunks(length_) = max(1, round(Int, smld.n_frames / length_))
+    numbers = unique(in_chunks(l) for l in (first_length, 5000, 2000, 1000) if l <= first_length)
+    filter!(n -> n == numbers[1] || count(usable) >= 20 * n * n_here, numbers)          # of fewer, hardly a chunk finds a link
+    length(numbers) == 1 && return _with_length(fit(0, numbers[1]))
+    (best, best_value) = (nothing, -Inf)
+    for n in numbers
+        fitted = fit(0, n)
+        fitted.only_beads && best !== nothing && break
+        corrected = _only(_apply_final_corrections(smld, fitted.smld_work, fitted.driftmodel, fitted.chunk_info, :registered), usable)
+        b = _Blinks(corrected, LegendrePolynomial(corrected; degree = 0))
+        none = _Pull(ntuple(_ -> Inf, Val(D)), ntuple(_ -> Inf, Val(D)))
+        n_coefficients = D * (fitted.driftmodel.intra[1].dm[1].degree + 1) * n * n_here
+        value = _evidence(b, zeros(1, corrected.n_datasets, D), none) - _EACH_COEFFICIENT * n_coefficients
+        if best === nothing || value > best_value
+            (best, best_value) = (fitted, value)
+        elseif n * n_here > 20          # up to 20 chunks take about a second, and a length can miss a link that the next one finds
+            break
+        end
+    end
+    return _with_length(best)
 end
+
+"The fit with the length of its chunks in frames instead of their number."
+_with_length(fitted) = fitted.n_chunks == 0 ? fitted : (; fitted..., chunk_frames = fitted.chunk_info.frames_per_chunk, n_chunks = 0)
 
 """
 Which localizations of `smld` last beyond the chunk of `chunk_info` that they are in: beads whose frames were joined over the dataset. Their position is

@@ -156,9 +156,85 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     end
     # The fit sees only localizations it can use; the drift it finds is taken from all of them
     usable = _usable(smld; uncertainties = quality != :fft)
-    # The joint fit cuts the datasets itself unless told how
-    choose_chunks = quality == :joint && chunk_frames == 0 && n_chunks == 0
-    choose_chunks && (chunk_frames = _joint_chunk_frames(smld, count(usable)))
+    fit(chunk_frames, n_chunks) = _fit_drift(smld, config, usable, chunk_frames, n_chunks)
+    choose_chunks = quality == :joint && chunk_frames == 0 && n_chunks == 0         # unless told how, by the data
+    fitted = choose_chunks ? _likeliest_fit(smld, usable, fit) : fit(chunk_frames, n_chunks)
+    if fitted.only_beads                # the datasets share no molecules, and the beads stay out of a fit in chunks
+        choose_chunks || @warn("SMLMDriftCorrection: datasets fitted whole, not in chunks (chunk_frames=$chunk_frames, n_chunks=$n_chunks): " *
+                               "they are tied only by beads whose localizations were joined over more than a chunk")
+        fitted = fit(0, 1)
+    end
+    (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, result, warned) = fitted
+    isempty(fitted.uncovered) ||
+        @warn("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
+              "$(fitted.uncovered) without localizations; fitting all $(length(smld_fit.emitters)) localizations")
+
+    # (Registered inter alignment is now CC-primary inside the tier — cross-correlation
+    # seeds + entropy refines + overlap arbiter — so the old post-hoc CC-rescue is no
+    # longer needed; :fft keeps its own pass-3 outlier re-alignment.)
+
+    # Apply corrections to get final SMLD
+    smld_corrected = _apply_final_corrections(smld, smld_work, driftmodel, chunk_info, dataset_mode)
+
+    # Compute final entropy
+    smld_judged = _only(smld_corrected, usable)
+    final_entropy = _compute_entropy(smld_judged, maxn)
+
+    # Compute residual drift diagnostic (intra + inter)
+    _K = min(20, max(1, length(smld_judged.emitters) ÷ max(1, smld_judged.n_datasets) - 1))
+    _diag_intra = position_frame_correlation(smld_judged; K=_K, mode=:intra)
+    _diag_inter = position_frame_correlation(smld_judged; K=_K, mode=:inter)
+    residual_corr = (
+        intra_summary = _diag_intra.summary,
+        intra_per_dataset = [(dataset=e.dataset, n_locs=e.n_locs, corr_x=e.corr_x, corr_y=e.corr_y, corr_z=e.corr_z) for e in _diag_intra.per_dataset],
+        inter = (corr_x=_diag_inter.corr_x, corr_y=_diag_inter.corr_y, corr_z=_diag_inter.corr_z),
+    )
+
+    # Every time slice against all other localizations: warns where a part lies beside the rest,
+    # and where a dataset or chunk holds too few localizations to tell
+    parts = Int[e.dataset for e in smld_fit.emitters]
+    per_part = [count(==(p), parts) for p in 1:smld_work.n_datasets]
+    if choose_chunks && any(n -> 0 < n < _SLICE_MIN_LOCS, per_part)         # chunks that the fit chose, too small for a slice: by the datasets as they came
+        parts = Int[e.dataset for e in smld_judged.emitters]
+        per_part = [count(==(p), parts) for p in 1:smld_judged.n_datasets]
+    end
+    check = _slice_check(smld_judged, parts)
+    _warn_slices(check, quality)
+    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned, dataset_mode == :registered && driftmodel.ndatasets == smld.n_datasets ? driftmodel.intra : nothing)
+    _warn_unchecked(per_part, check)
+
+    elapsed_s = (time_ns() - t_start) / 1e9
+
+    info = DriftInfo(;
+        model = driftmodel,
+        elapsed_s,
+        backend = :cpu,
+        iterations = result.iterations,
+        converged = result.converged,
+        entropy = final_entropy,
+        history = result.history,
+        roi_indices,
+        residual_correlation = residual_corr,
+        slice_error = check.largest,
+        slice_error_chance = check.chance,
+        slices = check.slices,
+        dataset_mode,
+        fitted.chunk_frames,
+        fitted.n_chunks
+    )
+
+    return (smld_corrected, info)
+end
+
+"""
+    _fit_drift(smld, config, usable, chunk_frames, n_chunks) -> NamedTuple
+
+The fit of `driftcorrect` in chunks of `chunk_frames` frames or in `n_chunks` a dataset (0 and 0: whole datasets), on the localizations `usable`.
+Returns the model with what it was fitted to; `only_beads`: the joint fit left beads out, and the molecules do not tie the datasets.
+"""
+function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool}, chunk_frames::Int, n_chunks::Int)
+    (; quality, degree, dataset_mode, maxn, max_iterations, convergence_tol, warm_start, verbose,
+       auto_roi, σ_loc, σ_target, roi_safety_factor, shift_scale) = config
 
     chunk_info = nothing
     smld_work = smld
@@ -170,7 +246,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         if quality == :joint && chunk_info.n_chunks > 1
             beads = usable .& _beyond_chunk(smld, chunk_info)
             has_beads = any(beads)
-            usable .&= .!beads
+            usable = usable .& .!beads
         end
 
         if verbose > 0
@@ -188,6 +264,7 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     smld_fit = _only(smld_work, usable)
     smld_estimation = smld_fit
     roi_indices = nothing  # Track which indices were used (nothing if not subsampled)
+    uncovered = Int[]      # datasets for which the region of auto_roi cannot be used
 
     if auto_roi
         # the degree of the polynomials the fit uses: a warm start's (a degree-2 warm start with
@@ -216,9 +293,6 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
                 if verbose > 0
                     @info("SMLMDriftCorrection: auto_roi selected $(length(roi_indices)) of $n_locs_total locs for estimation")
                 end
-            else
-                @warn("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
-                      "$(uncovered) without localizations; fitting all $n_locs_total localizations")
             end
         elseif verbose > 1
             @info("SMLMDriftCorrection: auto_roi not applied (have $n_locs_total, need $n_locs_required)")
@@ -256,65 +330,15 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
     elseif quality == :joint
         chunks_each = chunk_info === nothing ? 1 : chunk_info.n_chunks
         result = _driftcorrect_joint!(driftmodel, smld_estimation, dataset_mode, verbose; chunks_each)
-        if choose_chunks && has_beads && !result.linked && dataset_mode == :registered
-            # the datasets may share only these beads
-            return driftcorrect(smld; quality, degree, dataset_mode, n_chunks = 1, maxn, warm_start, verbose, auto_roi, σ_loc, σ_target, roi_safety_factor)
-        end
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
                                           max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
     end
 
-    # (Registered inter alignment is now CC-primary inside the tier — cross-correlation
-    # seeds + entropy refines + overlap arbiter — so the old post-hoc CC-rescue is no
-    # longer needed; :fft keeps its own pass-3 outlier re-alignment.)
-
-    # Apply corrections to get final SMLD
-    smld_corrected = _apply_final_corrections(smld, smld_work, driftmodel, chunk_info, dataset_mode)
-
-    # Compute final entropy
-    smld_judged = _only(smld_corrected, usable)
-    final_entropy = _compute_entropy(smld_judged, maxn)
-
-    # Compute residual drift diagnostic (intra + inter)
-    _K = min(20, max(1, length(smld_judged.emitters) ÷ max(1, smld_judged.n_datasets) - 1))
-    _diag_intra = position_frame_correlation(smld_judged; K=_K, mode=:intra)
-    _diag_inter = position_frame_correlation(smld_judged; K=_K, mode=:inter)
-    residual_corr = (
-        intra_summary = _diag_intra.summary,
-        intra_per_dataset = [(dataset=e.dataset, n_locs=e.n_locs, corr_x=e.corr_x, corr_y=e.corr_y, corr_z=e.corr_z) for e in _diag_intra.per_dataset],
-        inter = (corr_x=_diag_inter.corr_x, corr_y=_diag_inter.corr_y, corr_z=_diag_inter.corr_z),
-    )
-
-    # Every time slice against all other localizations: warns where a part lies beside the rest,
-    # and where a dataset or chunk holds too few localizations to tell
-    parts = Int[e.dataset for e in smld_fit.emitters]
-    check = _slice_check(smld_judged, parts)
-    _warn_slices(check, quality)
-    (quality == :fft || dataset_mode == :registered) && _warn_apart(smld_judged, warned, dataset_mode == :registered && driftmodel.ndatasets == smld.n_datasets ? driftmodel.intra : nothing)
-    _warn_unchecked([count(==(p), parts) for p in 1:smld_work.n_datasets], check)
-
-    elapsed_s = (time_ns() - t_start) / 1e9
-
-    info = DriftInfo(;
-        model = driftmodel,
-        elapsed_s,
-        backend = :cpu,
-        iterations = result.iterations,
-        converged = result.converged,
-        entropy = final_entropy,
-        history = result.history,
-        roi_indices,
-        residual_correlation = residual_corr,
-        slice_error = check.largest,
-        slice_error_chance = check.chance,
-        slices = check.slices,
-        dataset_mode,
-        chunk_frames = chunk_info === nothing ? 0 : chunk_frames,
-        n_chunks = chunk_info === nothing ? 0 : n_chunks
-    )
-
-    return (smld_corrected, info)
+    only_beads = quality == :joint && has_beads && !result.linked && smld.n_datasets > 1
+    whole = chunk_info === nothing || quality == :joint && chunk_info.n_chunks == 1
+    return (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, result, warned, only_beads, uncovered,
+            chunk_frames = whole ? 0 : chunk_frames, n_chunks = whole ? 0 : n_chunks)
 end
 
 """
@@ -322,7 +346,8 @@ end
 
 Continue drift correction from a previous result using the model from `info`.
 Pass the original, uncorrected `smld`. Continuation reuses the original run's
-`dataset_mode` and chunking, including for chunked continuous results.
+`dataset_mode` and chunking, including for chunked continuous results. A registered `:joint` result
+whose datasets were cut into chunks (`info.chunk_frames > 0`) cannot be continued so and throws an `ArgumentError`.
 Corrections preserve the input's dataset and frame numbering. The returned `history` and
 `iterations` describe this call: the history starts at the entropy of the model it was given,
 on this input and `maxn`, counted as the first iteration. A `:fft` result holds no drift within

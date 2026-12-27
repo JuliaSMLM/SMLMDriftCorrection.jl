@@ -251,31 +251,53 @@ end
     @test maximum(left(driftcorrect(smld; quality = :joint)[1], truth)) < 0.006
 end
 
-@testset "Chunks chosen by the number of localizations" begin
-    frames(n_locs, n_frames) = DC._joint_chunk_frames(BasicSMLD([Emitter2DFit{Float64}(0.0, 0.0, 1.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset = 1)],
-        IdealCamera(1:64, 1:64, 0.1), n_frames, 1, Dict{String,Any}()), n_locs)
-    @test (frames(20_000, 5000), frames(5000, 5000), frames(500, 5000)) == (1000, 3000, 5000)
-    # a drift that a parabola over 8000 frames does not follow
-    (smld, truth) = drifting(5; ndatasets = 3, nframes = 8000, density = 0.3, k_on = 0.04)
-    foreach(e -> (e.x += 0.05 * sin(e.frame / 700); e.y += 0.05 * cos(e.frame / 900)), smld.emitters)
-    (corrected, info) = driftcorrect(smld; quality = :joint)
-    @test 3000 < info.chunk_frames <= 5000
-    @test info.model.ndatasets == 6
-    whole = driftcorrect(smld; quality = :joint, n_chunks = 1)
-    @test last(whole).model.ndatasets == 3
-    @test maximum(left(corrected, truth)) < 0.5 * maximum(left(first(whole), truth))
+@testset "Chunks of the length that the data ask for" begin
+    # a stage that settles by 1 μm: chunks, although 400 localizations in 1000 frames are few
+    (smld, truth) = first_of_blinks(drifting(5; ndatasets = 1, nframes = 10_000, density = 2.0, k_on = 0.04, shift = 0.0, travel = 0.0)...)
+    foreach(e -> (e.x += 0.8 * (1 - exp(-e.frame / 2000)); e.y -= 0.6 * (1 - exp(-e.frame / 2000))), smld.emitters)
+    (corrected, info) = driftcorrect(smld; quality = :joint, dataset_mode = :continuous)
+    @test info.chunk_frames in (1000, 2000)
+    @test info.n_chunks == 0
+    @test info.model.ndatasets == 10_000 ÷ info.chunk_frames
+    @test maximum(left(corrected, truth)) < 0.003
     # the drift found corrects other localizations, whole datasets as they are
     @test all(hypot(a.x - b.x, a.y - b.y) < 1e-9 && a.frame == b.frame && a.dataset == b.dataset
               for (a, b) in zip(DC.correctdrift(smld, info).emitters, corrected.emitters))
-    short = typeof(smld)(smld.emitters[1:10], smld.camera, 1000, 3, smld.metadata)
+    short = typeof(smld)(smld.emitters[1:10], smld.camera, 1000, 1, smld.metadata)
     @test_throws "these localizations have" DC.correctdrift(short, info)
-    @test_throws "warm_start=info.model" driftcorrect(smld, info)
+
+    # chunks of fewer localizations than a time slice needs are checked all the same
+    (few, truth) = first_of_blinks(drifting(5; ndatasets = 1, nframes = 10_000, density = 0.5, k_on = 0.04, shift = 0.0, travel = 0.0)...)
+    foreach(e -> (e.x += 0.8 * (1 - exp(-e.frame / 2000)); e.y -= 0.6 * (1 - exp(-e.frame / 2000))), few.emitters)
+    (corrected, info) = @test_logs min_level = Base.CoreLogging.Warn driftcorrect(few; quality = :joint, dataset_mode = :continuous)
+    @test length(few.emitters) < 200 * info.model.ndatasets
+    @test length(info.slices) >= 2
+    @test maximum(left(corrected, truth)) < 0.006
+
+    # long datasets 300 nm apart with few localizations: hardly a chunk of them would find its place
+    (smld, truth) = first_of_blinks(drifting(6; ndatasets = 10, nframes = 20_000, density = 16.0, k_on = 0.0005, shift = 0.3, travel = 0.02)...)
+    (corrected, info) = @test_logs min_level = Base.CoreLogging.Warn driftcorrect(smld; quality = :joint)
+    @test (info.chunk_frames, info.n_chunks, info.model.ndatasets) == (0, 0, 10)
+    @test maximum(left(corrected, truth)) < 0.005
+    # so its result can be continued, one in chunks not
+    (again, _) = driftcorrect(smld, info; max_iterations = 1)
+    @test length(again.emitters) == length(smld.emitters)
+    (_, cut) = driftcorrect(smld; quality = :joint, n_chunks = 2)
+    @test (cut.chunk_frames, cut.n_chunks, cut.model.ndatasets) == (0, 2, 20)
+    @test_throws "warm_start=info.model" driftcorrect(smld, cut)
+
+    # many localizations: chunks of 1000 frames at once
+    many = BasicSMLD([Emitter2DFit{Float64}(1.0, 1.0, 1.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1) for f in repeat(1:5000, 4)],
+        IdealCamera(1:64, 1:64, 0.1), 5000, 1, Dict{String,Any}())
+    tried = Int[]
+    DC._likeliest_fit(many, trues(20_000), (_, n) -> (push!(tried, n); (; n_chunks = n, chunk_info = (; frames_per_chunk = 5000 ÷ n))))
+    @test tried == [5]
 end
 
-@testset "Beads joined over a whole dataset are not cut" begin
-    # datasets of 8000 frames that share only three such beads: the chunks chosen would have one place of a bead for all of them
+@testset "Beads joined over a whole dataset are not cut, $dataset_mode" for dataset_mode in (:registered, :continuous)
+    # datasets of 8000 frames that share only three such beads, which have one place for all chunks of a dataset
     Random.seed!(6)
-    offsets = [(0.0, 0.0), (0.12, -0.07), (-0.05, 0.16)]
+    offsets = dataset_mode == :registered ? [(0.0, 0.0), (0.12, -0.07), (-0.05, 0.16)] : [(0.0, 0.0), (0.1, 0.0), (0.2, 0.0)]
     emitters = Emitter2DFit{Float64}[]
     for (d, (u, v)) in enumerate(offsets)
         append!(emitters, [Emitter2DFit{Float64}(x + u, y + v, 1000.0, 0.0, 0.0003, 0.0003, 1.0, 0.0; σ_xy = 0.0, frame = 1, dataset = d) for (x, y) in [(2.0, 3.0), (5.0, 1.5), (3.5, 5.0)]])
@@ -284,9 +306,13 @@ end
             append!(emitters, [Emitter2DFit{Float64}(x + u + 0.1 * (f / 8000 - 0.5) + 0.01 * randn(), y + v + 0.01 * randn(), 1000.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = f, dataset = d) for f in rand(1:8000, 3)])
         end
     end
-    (_, info) = driftcorrect(BasicSMLD(emitters, IdealCamera(1:64, 1:64, 0.1), 8000, 3, Dict{String,Any}()); quality = :joint)
-    @test info.model.ndatasets == 3
-    @test all(d -> hypot((info.model.inter[d].dm .- offsets[d])...) < 0.004, 1:3)
+    smld = BasicSMLD(emitters, IdealCamera(1:64, 1:64, 0.1), 8000, 3, Dict{String,Any}())
+    placed(info) = info.model.ndatasets == 3 && all(d -> hypot((info.model.inter[d].dm .- info.model.inter[1].dm .- offsets[d])...) < 0.004, 1:3)
+    (_, info) = driftcorrect(smld; quality = :joint, dataset_mode)
+    @test placed(info)
+    # also where chunks were asked for, and the user is told
+    (_, info) = @test_logs (:warn, r"fitted whole, not in chunks") match_mode = :any driftcorrect(smld; quality = :joint, dataset_mode, chunk_frames = 2000)
+    @test placed(info)
 end
 
 @testset "Settings" begin
