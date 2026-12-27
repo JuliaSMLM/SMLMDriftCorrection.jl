@@ -123,7 +123,7 @@ function driftcorrect(smld::SMLD;
     return driftcorrect(smld, config)
 end
 
-function driftcorrect(smld::SMLD, config::DriftConfig)
+function driftcorrect(smld::S, config::DriftConfig) where {S<:SMLD}
     (; quality, degree, dataset_mode, chunk_frames, n_chunks,
        maxn, max_iterations, convergence_tol, warm_start, verbose,
        auto_roi, σ_loc, σ_target, roi_safety_factor, shift_scale) = config
@@ -155,16 +155,16 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
               "chunking requires dataset_mode=:continuous (got :$dataset_mode)")
     end
     # The fit sees only localizations it can use; the drift it finds is taken from all of them
-    usable = _usable(smld; uncertainties = quality != :fft)
-    fit(chunk_frames, n_chunks) = _fit_drift(smld, config, usable, chunk_frames, n_chunks)
+    all_usable = _usable(smld; uncertainties = quality != :fft)
+    fit(chunk_frames, n_chunks) = _fit_drift(smld, config, all_usable, chunk_frames, n_chunks)
     choose_chunks = quality == :joint && chunk_frames == 0 && n_chunks == 0         # unless told how, by the data
-    fitted = choose_chunks ? _likeliest_fit(smld, usable, fit) : fit(chunk_frames, n_chunks)
+    fitted::_Fitted{S} = choose_chunks ? _likeliest_fit(smld, all_usable, fit) : fit(chunk_frames, n_chunks)
     if fitted.only_beads                # the datasets share no molecules, and the beads stay out of a fit in chunks
         choose_chunks || @warn("SMLMDriftCorrection: datasets fitted whole, not in chunks (chunk_frames=$chunk_frames, n_chunks=$n_chunks): " *
                                "they are tied only by beads whose localizations were joined over more than a chunk")
         fitted = fit(0, 1)
     end
-    (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, result, warned) = fitted
+    (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, warned) = fitted
     isempty(fitted.uncovered) ||
         @warn("SMLMDriftCorrection: auto_roi not applied: its region leaves frames of dataset(s) " *
               "$(fitted.uncovered) without localizations; fitting all $(length(smld_fit.emitters)) localizations")
@@ -209,30 +209,52 @@ function driftcorrect(smld::SMLD, config::DriftConfig)
         model = driftmodel,
         elapsed_s,
         backend = :cpu,
-        iterations = result.iterations,
-        converged = result.converged,
+        fitted.iterations,
+        fitted.converged,
         entropy = final_entropy,
-        history = result.history,
+        fitted.history,
         roi_indices,
         residual_correlation = residual_corr,
         slice_error = check.largest,
         slice_error_chance = check.chance,
         slices = check.slices,
         dataset_mode,
-        fitted.chunk_frames,
-        fitted.n_chunks
+        # chunks that the fit chose are given by their length
+        chunk_frames = choose_chunks && fitted.n_chunks > 0 ? chunk_info.frames_per_chunk::Int : fitted.chunk_frames,
+        n_chunks = choose_chunks ? 0 : fitted.n_chunks
     )
 
     return (smld_corrected, info)
 end
 
 """
-    _fit_drift(smld, config, usable, chunk_frames, n_chunks) -> NamedTuple
+A drift that was found (`driftmodel`) and what it was fitted to: the localizations `usable` of the data cut into chunks (`chunk_info`), `smld_work`, without the others
+`smld_fit`. `only_beads`: the joint fit left beads out that a dataset needs which its molecules do not tie to the others. `uncovered`: datasets for which the region
+of `auto_roi` could not be used. The types are spelled out so that the compiler knows what `driftcorrect` returns.
+"""
+struct _Fitted{S<:SMLD}
+    driftmodel::LegendrePolynomial
+    usable::BitVector
+    chunk_info::Union{Nothing,NamedTuple}
+    smld_work::S
+    smld_fit::S
+    roi_indices::Union{Nothing,Vector{Int}}
+    iterations::Int
+    converged::Bool
+    history::Vector{Float64}
+    warned::Vector{Bool}
+    only_beads::Bool
+    uncovered::Vector{Int}
+    chunk_frames::Int
+    n_chunks::Int
+end
+
+"""
+    _fit_drift(smld, config, usable, chunk_frames, n_chunks) -> _Fitted
 
 The fit of `driftcorrect` in chunks of `chunk_frames` frames or in `n_chunks` a dataset (0 and 0: whole datasets), on the localizations `usable`.
-Returns the model with what it was fitted to; `only_beads`: the joint fit left beads out that a dataset needs which its molecules do not tie to the others.
 """
-function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool}, chunk_frames::Int, n_chunks::Int)
+function _fit_drift(smld::S, config::DriftConfig, usable::AbstractVector{Bool}, chunk_frames::Int, n_chunks::Int) where {S<:SMLD}
     (; quality, degree, dataset_mode, maxn, max_iterations, convergence_tol, warm_start, verbose,
        auto_roi, σ_loc, σ_target, roi_safety_factor, shift_scale) = config
 
@@ -329,7 +351,9 @@ function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool
         result = _driftcorrect_singlepass!(driftmodel, smld_estimation, dataset_mode, maxn, verbose, shift_scale; skip_init=skip_init, warned)
     elseif quality == :joint
         chunks_each = chunk_info === nothing ? 1 : chunk_info.n_chunks
-        result = _driftcorrect_joint!(driftmodel, smld_estimation, dataset_mode, verbose; chunks_each)
+        # `invokelatest`: the compiler does not look into the fit until it runs. In a function that hands keywords or qualities on, for data of a type it does not
+        # know, it otherwise worked for many minutes before the first call.
+        result = Base.invokelatest(_driftcorrect_joint!, driftmodel, smld_estimation, dataset_mode, verbose; chunks_each)::@NamedTuple{iterations::Int, converged::Bool, history::Vector{Float64}, apart::Vector{Int}}
     else  # :iterative
         result = _driftcorrect_iterative!(driftmodel, smld_estimation, dataset_mode, maxn,
                                           max_iterations, convergence_tol, verbose, shift_scale; skip_init=skip_init, warned)
@@ -338,8 +362,8 @@ function _fit_drift(smld::SMLD, config::DriftConfig, usable::AbstractVector{Bool
     # one precise localization that nothing follows at its place can pass for a bead; those that tie datasets are several in each
     only_beads = quality == :joint && count(>=(2), n_beads) >= 2 && any(c -> n_beads[(c - 1) ÷ chunk_info.n_chunks + 1] >= 2, result.apart)
     whole = chunk_info === nothing || quality == :joint && chunk_info.n_chunks == 1
-    return (; usable, chunk_info, smld_work, smld_fit, roi_indices, driftmodel, result, warned, only_beads, uncovered,
-            chunk_frames = whole ? 0 : chunk_frames, n_chunks = whole ? 0 : n_chunks)
+    return _Fitted{S}(driftmodel, usable, chunk_info, smld_work, smld_fit, roi_indices, result.iterations, result.converged, result.history, warned,
+                   only_beads, uncovered, whole ? 0 : chunk_frames, whole ? 0 : n_chunks)
 end
 
 """

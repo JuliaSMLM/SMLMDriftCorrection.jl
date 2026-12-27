@@ -294,16 +294,16 @@ end
     push!(smld.emitters, Emitter2DFit{Float64}(0.5, 0.5, 1000.0, 0.0, 0.0005, 0.0005, 1.0, 0.0; σ_xy = 0.0, frame = 3, dataset = 1))
     fit(_, n) = DC._fit_drift(smld, DriftConfig(quality = :joint), trues(length(smld.emitters)), 0, n)
     @test !fit(0, 3).only_beads
-    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), fit).chunk_frames in (1000, 2000)
+    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), fit).n_chunks in (3, 6)
     # but no length in which that dataset loses its place, though all others gain
     lose(_, n) = (f = fit(0, n); n > 1 && foreach(c -> f.driftmodel.inter[c].dm[1] += 0.4, 2n+1:3n); f)
-    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), lose).chunk_frames == 0
+    @test DC._likeliest_fit(smld, trues(length(smld.emitters)), lose).n_chunks == 0
 
     # many localizations: chunks of 1000 frames at once
     many = BasicSMLD([Emitter2DFit{Float64}(1.0, 1.0, 1.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame = f, dataset = 1) for f in repeat(1:5000, 4)],
         IdealCamera(1:64, 1:64, 0.1), 5000, 1, Dict{String,Any}())
     tried = Int[]
-    DC._likeliest_fit(many, trues(20_000), (_, n) -> (push!(tried, n); (; n_chunks = n, chunk_info = (; frames_per_chunk = 5000 ÷ n))))
+    DC._likeliest_fit(many, trues(20_000), (_, n) -> push!(tried, n))
     @test tried == [5]
 end
 
@@ -326,6 +326,16 @@ end
     # also where chunks were asked for, and the user is told
     (_, info) = @test_logs (:warn, r"fitted whole, not in chunks") match_mode = :any driftcorrect(smld; quality = :joint, dataset_mode, chunk_frames = 2000)
     @test placed(info)
+end
+
+"A caller of which the compiler knows neither the type of the data nor the keywords, as a wrapper that reads files."
+several(makes; qualities = (:joint,), kw...) = [(smld = make(); map(quality -> driftcorrect(smld; quality, kw...), qualities)) for make in makes]
+
+@testset "The compiler is soon done" begin
+    (smld, _) = drifting(1; ndatasets = 2)
+    @test Base.return_types(driftcorrect, (typeof(smld), DriftConfig)) == [Tuple{typeof(smld), DriftInfo{DC.LegendrePolynomial}}]
+    # it looked into the joint fit for all types of data that there could be, for many minutes; now 5 s
+    @test (@elapsed precompile(several, (Vector{Function},))) < 60
 end
 
 @testset "Settings" begin

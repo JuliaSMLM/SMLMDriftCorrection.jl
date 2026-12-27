@@ -775,36 +775,37 @@ taken where they make the corrected localizations more likely by `_EACH_COEFFICI
 that does not ends it, since many chunks without links take long. None is taken in which a dataset gets less likely. A stage that settles gains 3 and more, ordinary drift 2 at most.
 """
 function _likeliest_fit(smld::SMLD, usable::AbstractVector{Bool}, fit)
-    D = nDims(smld)
     n_here = length(unique(e.dataset for e in smld.emitters))
     per_frame = count(usable) / max(1, smld.n_frames * n_here)
     first_length = per_frame < 1 ? smld.n_frames : clamp(3000 / per_frame, 1000, 5000)
     in_chunks(length_) = max(1, round(Int, smld.n_frames / length_))
     numbers = unique(in_chunks(l) for l in (first_length, 5000, 2000, 1000) if l <= first_length)
     filter!(n -> n == numbers[1] || count(usable) >= 20 * n * n_here, numbers)          # of fewer, hardly a chunk finds a link
-    length(numbers) == 1 && return _with_length(fit(0, numbers[1]))
-    (best, best_value, best_each) = (nothing, -Inf, Float64[])
-    for n in numbers
+    best = fit(0, numbers[1])
+    length(numbers) == 1 && return best
+    (best_value, best_each) = Base.invokelatest(_value, smld, usable, best, numbers[1] * n_here)::Tuple{Float64,Vector{Float64}}         # hidden from the compiler as the fit
+    for n in numbers[2:end]
         fitted = fit(0, n)
-        fitted.only_beads && best !== nothing && break
-        corrected = _only(_apply_final_corrections(smld, fitted.smld_work, fitted.driftmodel, fitted.chunk_info, :registered), usable)
-        b = _Blinks(corrected, LegendrePolynomial(corrected; degree = 0))
-        n_coefficients = D * (fitted.driftmodel.intra[1].dm[1].degree + 1) * n * n_here
-        each = _evidence_each(b, zeros(1, corrected.n_datasets, D))
-        value = sum(each) - _EACH_COEFFICIENT * n_coefficients
+        fitted.only_beads && break
+        (value, each) = Base.invokelatest(_value, smld, usable, fitted, n * n_here)::Tuple{Float64,Vector{Float64}}
         # none may pay for the others: a dataset of few localizations can lose the place of a chunk. With all in place each gains.
-        lost = best !== nothing && any(((now, before),) -> before > 10 && now < 0.95 * before, zip(each, best_each))
-        if best === nothing || value > best_value && !lost
+        lost = any(((now, before),) -> before > 10 && now < 0.95 * before, zip(each, best_each))
+        if value > best_value && !lost
             (best, best_value, best_each) = (fitted, value, each)
         elseif n * n_here > 20          # up to 20 chunks take about a second, and a length can miss a link that the next one finds
             break
         end
     end
-    return _with_length(best)
+    return best
 end
 
-"The fit with the length of its chunks in frames instead of their number."
-_with_length(fitted) = fitted.n_chunks == 0 ? fitted : (; fitted..., chunk_frames = fitted.chunk_info.frames_per_chunk, n_chunks = 0)
+"How likely the drift in `fitted` makes the localizations, less `_EACH_COEFFICIENT` for every coefficient of its `n` chunks, and the part of each dataset."
+function _value(smld::SMLD, usable::AbstractVector{Bool}, fitted, n::Int)
+    D = nDims(smld)
+    corrected = _only(_apply_final_corrections(smld, fitted.smld_work, fitted.driftmodel, fitted.chunk_info, :registered), usable)
+    each = _evidence_each(_Blinks(corrected, LegendrePolynomial(corrected; degree = 0)), zeros(1, corrected.n_datasets, D))
+    return sum(each) - _EACH_COEFFICIENT * D * (fitted.driftmodel.intra[1].dm[1].degree + 1) * n, each
+end
 
 """
 Which localizations of `smld` last beyond the chunk of `chunk_info` that they are in: beads whose frames were joined over the dataset. Their position is
