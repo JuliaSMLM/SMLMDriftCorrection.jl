@@ -559,8 +559,12 @@ end
 
 "The shift of `sd` from `ref` that sites seen many times, or precise localizations, show beyond doubt, else `nothing`."
 function _shift_on_beads(ref::SMLD, sd::SMLD, n_dims::Int)
-    seed = _align_seed(ref, sd, _shared_sites(ref, sd, _site_weights(ref), n_dims), 0.05; limit = _CC_MAX_SHIFT)
-    seed.k > 1 && seed.chance < _SURE && return seed.shift
+    sites = _shared_sites(ref, sd, _site_weights(ref), n_dims)
+    # the correlations of the whole field only where both have enough sites seen many times for one shift to be beyond doubt
+    if any(s -> _log_shifts(s.places, sum(s.w), s.expected) < _SURE, sites[2:end])
+        seed = _align_seed(ref, sd, sites, 0.05; limit = _CC_MAX_SHIFT)
+        seed.k > 1 && seed.chance < _SURE && return seed.shift
+    end
     precise = _precise_shift(_precise_sites(ref, sd, n_dims), n_dims; limit = _CC_MAX_SHIFT)
     return precise.chance < _SURE ? precise.shift : nothing
 end

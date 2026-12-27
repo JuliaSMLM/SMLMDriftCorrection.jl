@@ -222,6 +222,15 @@ end
     @test memory(20_000) < 15 * memory(2_000)
 end
 
+@testset "No search for beads where nothing can be one" begin
+    # the correlations of a field of 40 μm take 100 MB for each pair of datasets; 1200 pairs of sparse datasets took minutes
+    molecules(d) = BasicSMLD([Emitter2DFit{Float64}(40 * rand(), 40 * rand(), 1000.0, 0.0, 0.01, 0.01, 1.0, 0.0; σ_xy = 0.0, frame, dataset = d) for frame in 1:100],
+        IdealCamera(1:400, 1:400, 0.1), 100, 2, Dict{String,Any}())
+    (one, other) = (molecules(1), molecules(2))
+    @test DC._shift_on_beads(one, other, 2) === nothing
+    @test (@allocated DC._shift_on_beads(one, other, 2)) < 10_000_000
+end
+
 @testset "Settings" begin
     (smld, truth) = drifting(1; ndatasets = 3)
     (_, first_fit) = driftcorrect(smld; quality = :joint)

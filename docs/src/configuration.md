@@ -40,7 +40,11 @@ No tier but `:joint` applies a cross-correlation shift with a component over 5 Î
 
 A drift that a polynomial of the chosen `degree` cannot follow (for example a line plus one wave over the movie) is not fitted by the closest polynomial: the fit makes as many localizations compact as it can, so the result can be right for part of the movie and tens of nm off for the rest, and in such cases it can be worse than no correction. This concerns above all one long movie at the default settings, which do not chunk. A finished correction is checked for it, with a warning (see [Check of the Corrected Data](@ref)).
 
-For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning:
+For one long movie use `chunk_frames` or `n_chunks`, which split each dataset into temporal segments, each modeled independently. A chunk should hold at least about 500 localizations. Registered mode ignores both with a warning.
+
+With `quality=:joint` a chunk needs fewer, because every chunk is fitted to all others, and shorter chunks follow faster drift. A rule by the number of localizations per 1000 frames, after the blinks are joined: 1000 and more, chunks of 1000 frames; 250 to 1000, chunks of 2000 frames; fewer, no chunks and `degree=3`. Several datasets can be cut too: the tie between the end of one chunk and the start of the next gives way where the stage was moved between two datasets.
+
+For the default tier, for example:
 
 ```julia
 # Split into ~2500-frame chunks: round(n_frames / 2500) equal chunks, the last
